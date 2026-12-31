@@ -1,14 +1,18 @@
 """控制器：把存储、截图、OBS、任务流程串起来。界面只调用这里的方法、监听这里的信号。"""
+import copy
 import os
+import re
 import shutil
-from datetime import date
+import threading
+import time
+from datetime import date, timedelta
 
 import datetime as dt
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import capture, naming, scheduler as S, timefmt
+from . import capture, naming, scheduler as S, timefmt, win32util
 from .constants import KIND_FIRST, KIND_LAST, KIND_MID, STEP_DONE, STEP_FIRST, STEP_LAST, STEP_LOGIN, STEP_WORK
-from .models import new_customer, new_plan_item, new_task, now_iso
+from .models import new_customer, new_plan_item, new_task, now_iso, uid
 from .obs import STATE_CONNECTED, STATE_RECORDING
 
 
@@ -19,14 +23,30 @@ class Controller(QObject):
     toast = Signal(str, str)      # 级别 info | warn | error，文本
     open_plan = Signal(object)    # 请求主窗口切到某天的当日计划
     overlay_changed = Signal()    # 设置里的悬浮窗外观变了
+    settingsReloaded = Signal()   # 恢复备份后：主程序需重新注册热键、重连 OBS，设置页重载
+    videoSessionsFound = Signal(list)
 
     def __init__(self, store, obs=None):
         super().__init__()
         self.store = store
         self.obs = obs
         self.overlay = None       # 由 main 注入，截图时需要临时隐藏
+        self.main_window = None   # 由 main 注入，随时截图框选时临时隐藏、截完恢复
+        self._picker = None       # 正在显示的框选层，避免热键连按叠出多个
         self._day = date.today()
         self._recording_task_id = None      # 这次录制属于哪个任务（停止时据此归档）
+        self._media = None        # 网页视频控制后端，首次使用时才创建
+        self._overtime_warned = set()
+        self._last_disk_warn = 0.0
+        self._note_dirty = False
+        self._note_timer = QTimer(self)
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(700)
+        self._note_timer.timeout.connect(self.flush_note)
+        from PySide6.QtCore import QCoreApplication
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.flush_note)
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._on_tick)
@@ -60,6 +80,10 @@ class Controller(QObject):
     def boot(self):
         """启动：顺延临时任务、生成今天的计划、恢复没做完的任务。返回要提示用户的信息。"""
         today = date.today()
+        try:
+            self.store.auto_backup()
+        except OSError:
+            pass
         moved = S.rollover(self.data, today)
         self._ensure_plan(today)
         self._day_timer.start()
@@ -207,7 +231,7 @@ class Controller(QObject):
             return
         self.set_status(d, item_id, "todo" if it["status"] == "skip" else "skip")
 
-    ITEM_FIELDS = ("name", "game", "content", "est_minutes", "note", "icon")
+    ITEM_FIELDS = ("name", "game", "content", "est_minutes", "note", "icon", "amount")
 
     def update_item(self, d, item_id, sync_customer=False, **fields):
         """改计划里某一项的属性。已经开始的任务同步改它的任务记录；日常项可以选择连总表一起改。"""
@@ -232,7 +256,7 @@ class Controller(QObject):
             c = self.store.customer(it["source_id"])
             if c:
                 for k in self.ITEM_FIELDS:
-                    if k in fields and k != "note":
+                    if k in fields and k not in ("note", "amount"):
                         c[k] = fields[k]
         self.store.save()
         self.changed.emit()
@@ -251,6 +275,7 @@ class Controller(QObject):
             if task and not task["segments"] and not task["shots"]:
                 # 从没开始过、只是勾了一下：取消后把补出来的那条空记录收回
                 self.data["tasks"].remove(task)
+                self.store.invalidate_tasks()
                 it["task_id"], task = None, None
                 it["status"] = "todo"
             else:
@@ -263,6 +288,7 @@ class Controller(QObject):
             if task is None:
                 task = new_task(d.isoformat(), it)
                 self.data["tasks"].append(task)
+                self.store.invalidate_tasks()
                 it["task_id"] = task["id"]
             if task["segments"] and task["segments"][-1][1] is None:
                 task["segments"][-1][1] = now_iso()
@@ -289,6 +315,7 @@ class Controller(QObject):
         else:
             task = new_task(d.isoformat(), it)
             self.data["tasks"].append(task)
+            self.store.invalidate_tasks()
             it["status"] = "inprogress"
             it["task_id"] = task["id"]
         self.data["current"] = {"date": d.isoformat(), "item_id": it["id"], "task_id": task["id"],
@@ -317,14 +344,27 @@ class Controller(QObject):
         if self.step == STEP_LOGIN:
             self.next_step()
 
-    def take_shot(self, kind, label=""):
+    def take_shot(self, kind, label="", region=None):
         task = self.current_task()
         if not task or self.step in (None, STEP_LOGIN, STEP_DONE):
             self.toast.emit("warn", "先在列表里选一个任务点开始")
             return None
+        if region is None:
+            region = bool(self.settings.get("region_capture", True))
         if not task["folder"]:
             task["folder"] = naming.task_folder(self.settings["root_path"], task)
         when = dt.datetime.now()
+        if region:
+            if self._picker is not None:
+                self.toast.emit("warn", "正在框选截图，请先确认或按 Esc 取消")
+                return None
+
+            def save_crop(crop):
+                self._check_disk_space(task["folder"])
+                path = capture.save_shot(task["folder"], kind, label, crop, when)
+                self._record_saved_shot(task, kind, label, when, path)
+            return self._begin_region_pick(hide_main=False, on_confirmed=save_crop)
+
         hide = bool(self.settings["hide_overlay_on_capture"] and self.overlay is not None
                     and self.overlay.isVisible())
         if hide:
@@ -339,17 +379,153 @@ class Controller(QObject):
             if not image or image.isNull():
                 self.toast.emit("error", "截图失败：没有可用的屏幕")
                 return
+            self._check_disk_space(task["folder"])
             path = capture.save_shot(task["folder"], kind, label, image, when)
         finally:
             if hide:
                 self.overlay.set_capture_hidden(False)
+        self._record_saved_shot(task, kind, label, when, path)
+
+    def _record_saved_shot(self, task, kind, label, when, path):
         task["shots"].append({"kind": kind, "label": label, "time": when.isoformat(), "path": path})
-        if kind == KIND_LAST and self.step in (STEP_FIRST, STEP_WORK):
+        cur = self.current_task()
+        if kind == KIND_LAST and cur and cur["id"] == task["id"] and self.step in (STEP_FIRST, STEP_WORK):
             self._set_step(STEP_LAST)     # 首图不自动推进：可能要连着截好几张，由用户点"下一步"
         self._assign_record(task)
         self.store.save()
         self.taskChanged.emit()
         self.toast.emit("info", f"已保存 {os.path.basename(path)}")
+
+    # ---------- 框选 / 随时截图 ----------
+    def _begin_region_pick(self, hide_main=False, on_confirmed=None):
+        if self._picker is not None:
+            self.toast.emit("warn", "正在框选截图，请先确认或按 Esc 取消")
+            return None
+        ov_vis = bool(self.overlay is not None and self.overlay.isVisible())
+        win = self.main_window
+        main_vis = bool(hide_main and win is not None and win.isVisible())
+        if ov_vis:
+            self.overlay.hide()
+        if main_vis:
+            win.hide()
+        QTimer.singleShot(150 if (ov_vis or main_vis) else 0,
+                          lambda: self._open_picker(ov_vis, main_vis, on_confirmed))
+        return True
+
+    def _open_picker(self, ov_vis, main_vis, on_confirmed):
+        def restore():
+            if ov_vis and self.overlay is not None:
+                self.overlay.show()
+            if main_vis and self.main_window is not None:
+                self.main_window.show()
+
+        try:
+            image, origin = capture.grab_desktop()
+        except Exception as e:
+            restore()
+            self.toast.emit("error", f"截图失败：{e}")
+            return
+        if image is None or image.isNull() or origin is None:
+            restore()
+            self.toast.emit("error", "截图失败：没有可用的屏幕")
+            return
+
+        from ui.region_select import RegionSelector
+        picker = RegionSelector(image, origin)
+        self._picker = picker
+
+        def done():
+            if self._picker is picker:
+                self._picker = None
+            restore()
+
+        def on_ok(global_rect):
+            out_image = getattr(picker, "output_image", None)
+            done()
+            local = global_rect.translated(-origin) if global_rect is not None else None
+            crop = out_image or capture.crop_image(image, local)
+            if crop is None:
+                self.toast.emit("warn", "框选范围太小，未保存截图")
+                return
+            if on_confirmed is not None:
+                on_confirmed(crop)
+
+        def on_cancel():
+            done()
+            self.toast.emit("info", "已取消截图")
+
+        picker.confirmed.connect(on_ok)
+        picker.cancelled.connect(on_cancel)
+        picker.show()
+        picker.raise_()
+        picker.activateWindow()
+        return True
+
+    def shot_anywhere(self):
+        """随时截图：不要求有进行中的任务，框选后弹窗选择保存到哪个任务文件夹。"""
+        return self._begin_region_pick(
+            hide_main=True,
+            on_confirmed=lambda crop: self._prompt_shot_target(crop, dt.datetime.now()))
+
+    def _prompt_shot_target(self, image, when):
+        from PySide6.QtWidgets import QDialog
+        from ui.dialogs import ShotTargetDialog
+        from ui.shell import exec_dialog
+        parent = self.main_window if (self.main_window is not None and self.main_window.isVisible()) else None
+        dlg = ShotTargetDialog(parent, self, image)
+        if exec_dialog(dlg) == QDialog.DialogCode.Accepted:
+            return self.save_shot_to_folder(image, dlg.folder(), label=dlg.label(),
+                                            task=dlg.selected_task(), when=when,
+                                            copy=dlg.copy_to_clipboard())
+        self.toast.emit("info", "已取消保存截图")
+        return None
+
+    def shot_target_options(self, limit=120):
+        """随时截图可选的任务文件夹：当前任务置顶，其余按日期从新到旧。"""
+        cur = self.current_task()
+        cur_id = cur["id"] if cur else None
+        tasks = [t for t in self.data.get("tasks", []) if t]
+        tasks.sort(key=lambda t: (t.get("date") or "", t.get("created_at") or ""), reverse=True)
+        tasks.sort(key=lambda t: 1 if t["id"] == cur_id else 0, reverse=True)
+        out, seen = [], set()
+        for t in tasks[:limit]:
+            folder = t.get("folder") or naming.task_folder(self.settings["root_path"], t)
+            key = os.path.normcase(os.path.abspath(folder))
+            if key in seen:
+                continue
+            seen.add(key)
+            sub = " · ".join(p for p in (t.get("game"), t.get("content")) if p)
+            day = (t.get("date") or "")[5:]
+            text = f"{day}  {t.get('name') or '未命名'}" + (f"  {sub}" if sub else "")
+            if t["id"] == cur_id:
+                text = "【当前】" + text
+            out.append({"task": t, "folder": folder, "text": text, "key": key})
+        return out
+
+    def save_shot_to_folder(self, image, folder, label="", task=None, when=None, copy=False):
+        """把随时截图存进指定文件夹；匹配到任务时同时记入该任务的截图列表（kind='截图'，不参与首/尾图合并）。"""
+        if image is None or image.isNull() or not folder:
+            self.toast.emit("error", "截图保存失败：图像或文件夹无效")
+            return None
+        when = when or dt.datetime.now()
+        self._check_disk_space(folder)
+        try:
+            target_dir = self._ensure_task_folder(task) if task is not None else folder
+            os.makedirs(target_dir, exist_ok=True)
+            path = capture.save_shot(target_dir, "截图", label, image, when)
+        except OSError as e:
+            self.toast.emit("error", f"截图保存失败：{e}")
+            return None
+        if task is not None:
+            task["shots"].append({"kind": "截图", "label": label, "time": when.isoformat(), "path": path})
+            self.store.save()
+            self.taskChanged.emit()
+            self.changed.emit()
+        if copy:
+            capture.copy_image(path)
+        self.toast.emit("done", f"截图已保存到「{os.path.basename(target_dir)}」"
+                                + ("，已复制到剪贴板" if copy else ""))
+        return path
 
     def _start_segment(self):
         task = self.current_task()
@@ -393,13 +569,52 @@ class Controller(QObject):
             self.obs.resume_record()
 
     def set_note(self, text):
+        """备注先立刻写进内存（切任务/刷新都能马上读到），停止输入 700ms 后再落盘，避免每敲一个字母全量写 JSON。"""
         task = self.current_task()
         if task:
             task["note"] = text
         item = self.current_item()
         if item:
             item["note"] = text
-        self.store.save()
+        self._note_dirty = True
+        self._note_timer.start()
+
+    def flush_note(self):
+        if self._note_timer.isActive():
+            self._note_timer.stop()
+        if self._note_dirty:
+            self._note_dirty = False
+            self.store.save()
+
+    def _check_disk_space(self, folder):
+        thr = float(self.settings.get("min_free_disk_gb", 5) or 0)
+        if thr <= 0:
+            return True
+        free = capture.disk_free_gb(folder)
+        if free < thr:
+            now = time.time()
+            if now - self._last_disk_warn >= 600:      # 10 分钟内最多提醒一次，避免刷屏
+                self._last_disk_warn = now
+                self.toast.emit("warn", f"磁盘剩余空间只剩 {free:.1f} GB（预警线 {thr:g} GB），建议清理旧截图 / 录像")
+            return False
+        return True
+
+    def _check_overtime(self, task):
+        est = task.get("est_minutes") or 0
+        if not est or est <= 0 or not self.settings.get("overtime_remind", True):
+            return
+        tid = task["id"]
+        secs = self.elapsed_seconds()
+        if secs >= est * 60 and tid not in self._overtime_warned:
+            self._overtime_warned.add(tid)
+            self.toast.emit("warn", f"「{task['name']} · {task['content']}」已超过预计用时 {est} 分钟")
+            try:
+                from PySide6.QtWidgets import QApplication
+                QApplication.beep()
+            except Exception:
+                pass
+        elif secs < est * 60 and tid in self._overtime_warned:
+            self._overtime_warned.discard(tid)
 
     def set_shot_label(self, task_id, index, label):
         task = self.store.task(task_id)
@@ -417,13 +632,174 @@ class Controller(QObject):
             self.taskChanged.emit()
             self.changed.emit()
 
-    def remove_shot(self, task_id, index):
+    def _inside_roots(self, path, roots):
+        if not path:
+            return False
+        try:
+            rp = os.path.normcase(os.path.realpath(path))
+            for r in roots:
+                if not r:
+                    continue
+                rr = os.path.normcase(os.path.realpath(r))
+                if rp != rr and os.path.commonpath([rp, rr]) == rr:
+                    return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    def remove_shot(self, task_id, index, delete_file=False):
         task = self.store.task(task_id)
-        if task and 0 <= index < len(task["shots"]):
-            task["shots"].pop(index)
-            self.store.save()
-            self.taskChanged.emit()
-            self.changed.emit()
+        if not task or not (0 <= index < len(task["shots"])):
+            return
+        path = task["shots"][index].get("path")
+        if delete_file and path and os.path.exists(path):
+            if self._inside_roots(path, [self.settings["root_path"], task.get("folder")]):
+                if win32util.move_to_recycle_bin(path):
+                    self.toast.emit("done", "截图文件已移入回收站")
+                else:
+                    self.toast.emit("warn", "文件移入回收站失败，只移除了记录（原文件仍在磁盘）")
+            else:
+                self.toast.emit("warn", "文件不在截图根目录内，为安全起见只移除了记录")
+        task["shots"].pop(index)
+        self.store.save()
+        self.taskChanged.emit()
+        self.changed.emit()
+
+    def delete_task(self, task_id, delete_files=False):
+        """删除任务表中的一条记录；delete_files=True 时把任务文件夹里属于根目录的文件一并移入回收站。"""
+        task = self.store.task(task_id)
+        if not task:
+            return False
+        if self.current_task() and self.current_task()["id"] == task_id:
+            self.flush_note()
+            self.data["current"] = None
+        self.data["tasks"].remove(task)
+        self.store.invalidate_tasks()
+        for plan in self.data.get("plans", {}).values():
+            for it in plan.get("items", []):
+                if it.get("task_id") == task_id:
+                    it["task_id"] = None
+                    if it["status"] == "inprogress":
+                        it["status"] = "todo"
+        failed = 0
+        if delete_files:
+            root = self.settings["root_path"]
+            folder = task.get("folder")
+            if folder and os.path.isdir(folder) and self._inside_roots(folder, [root]):
+                if not win32util.move_to_recycle_bin(folder):
+                    failed += 1
+            rec = task.get("record_path")
+            if rec and os.path.isfile(rec) and self._inside_roots(rec, [root]):
+                if not win32util.move_to_recycle_bin(rec):
+                    failed += 1
+        self.store.save()
+        self.taskChanged.emit()
+        self.changed.emit()
+        self.toast.emit("warn" if failed else "info",
+                        "任务记录已删除" + (f"，但有 {failed} 处文件没能移入回收站（保留在磁盘）" if failed else
+                                            ("，相关文件已移入回收站" if delete_files else "（文件保留在磁盘）")))
+        return True
+
+    # ---------- 截图清理 ----------
+    def scan_cleanup(self, mode=0, days=30):
+        """预览清理范围（不改动任何文件）。返回 {files: [...], folders: [...], bytes: N}。
+        mode 0 = N 天前日期目录里的原图/录像（保留合并_*.png）；mode 1 = N 天前的整个日期任务子文件夹；mode 2 = 孤儿文件夹。"""
+        root = self.settings["root_path"]
+        cutoff = self.today() - timedelta(days=max(0, int(days)))
+        files, folders, total = [], [], 0
+        date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+        def dir_size(p):
+            s = 0
+            for dp, _dn, fn in os.walk(p):
+                for name in fn:
+                    try:
+                        s += os.path.getsize(os.path.join(dp, name))
+                    except OSError:
+                        pass
+            return s
+
+        known_folders = {os.path.normcase(os.path.abspath(t["folder"]))
+                         for t in self.data.get("tasks", []) if t.get("folder")}
+        for dp in self._all_child_task_dirs(root):
+            parent_date = os.path.basename(os.path.dirname(dp))
+            is_old_date = bool(date_re.match(parent_date)) and dt.date.fromisoformat(parent_date) < cutoff
+            is_task_folder = os.path.normcase(os.path.abspath(dp)) in known_folders
+            if mode == 0 and is_old_date:
+                for p in self._walk_files(dp):
+                    if os.path.basename(p).startswith("合并_") and p.lower().endswith(".png"):
+                        continue
+                    files.append(p)
+                    try:
+                        total += os.path.getsize(p)
+                    except OSError:
+                        pass
+            elif mode == 1 and is_old_date:
+                folders.append(dp)
+                total += dir_size(dp)
+            elif mode == 2 and date_re.match(parent_date) and not is_task_folder:
+                # 只把不在任何任务目录链路上的目录视为孤儿（父目录已算孤儿就不重复收子目录）
+                ap = os.path.normcase(os.path.abspath(dp))
+                if not any(ap.startswith(os.path.normcase(os.path.abspath(f)) + os.sep) for f in folders):
+                    folders.append(dp)
+                    total += dir_size(dp)
+        return {"mode": mode, "days": days, "files": files, "folders": folders, "bytes": total}
+
+    def _all_child_task_dirs(self, root):
+        """遍历 <根目录>/<日期或目录>/<子目录> 两级目录（跳过客不相关顶层目录）。"""
+        if not root or not os.path.isdir(root):
+            return []
+        out = []
+        for d1 in sorted(os.listdir(root)):
+            p1 = os.path.join(root, d1)
+            if not os.path.isdir(p1) or d1 == "录屏":
+                continue
+            for d2 in sorted(os.listdir(p1)):
+                p2 = os.path.join(p1, d2)
+                if os.path.isdir(p2):
+                    out.append(p2)
+        return out
+
+    @staticmethod
+    def _walk_files(folder):
+        out = []
+        for dp, _dn, fn in os.walk(folder):
+            for name in fn:
+                out.append(os.path.join(dp, name))
+        return out
+
+    def execute_cleanup(self, plan):
+        """按 scan_cleanup 的结果把文件 / 文件夹移入回收站，并清理任务记录里指向已删文件的引用。返回 (成功数, 总数)。"""
+        files, folders = list(plan.get("files") or []), list(plan.get("folders") or [])
+        moved, total = 0, len(files) + len(folders)
+        removed_files = set()
+        removed_folders = []
+        for p in files:
+            if os.path.exists(p) and win32util.move_to_recycle_bin(p):
+                moved += 1
+                removed_files.add(os.path.normcase(os.path.abspath(p)))
+        for f in folders:
+            if os.path.isdir(f) and win32util.move_to_recycle_bin(f):
+                moved += 1
+                removed_folders.append(os.path.normcase(os.path.abspath(f)))
+
+        for t in self.data.get("tasks", []):
+            t["shots"] = [s for s in t.get("shots", [])
+                          if os.path.normcase(os.path.abspath(s.get("path") or "")) not in removed_files
+                          and not any(os.path.normcase(os.path.abspath(s.get("path") or "")).startswith(rf + os.sep)
+                                      for rf in removed_folders)]
+            rec = t.get("record_path") or ""
+            nrec = os.path.normcase(os.path.abspath(rec))
+            if rec and (nrec in removed_files or any(nrec.startswith(rf + os.sep) for rf in removed_folders)):
+                t["record_path"] = None
+            tf = os.path.normcase(os.path.abspath(t["folder"])) if t.get("folder") else ""
+            if tf and any(tf == rf or tf.startswith(rf + os.sep) for rf in removed_folders):
+                t["folder"] = None
+        self.store.save()
+        self.taskChanged.emit()
+        self.changed.emit()
+        self.toast.emit("done" if moved == total else "warn", f"已把 {moved} 项移入回收站" + (f"（共 {total} 项，部分失败）" if moved != total else ""))
+        return moved, total
 
     def finish(self):
         task = self.current_task()
@@ -437,6 +813,8 @@ class Controller(QObject):
         self._maybe_stop_record(task)
         self._assign_record(task)
         self._set_step(STEP_DONE)
+        self.flush_note()
+        self.store.save()
         self.changed.emit()
         return task
 
@@ -461,7 +839,7 @@ class Controller(QObject):
         self.changed.emit()
 
     # ---------- 任务表 ----------
-    TASK_FIELDS = ("name", "game", "content", "type", "note", "date", "est_minutes", "icon")
+    TASK_FIELDS = ("name", "game", "content", "type", "note", "date", "est_minutes", "icon", "amount")
 
     def update_task(self, task_id, sync_customer=False, **fields):
         """改任务表里的一行：name / game / content / type / status / note / date / segments / est_minutes / icon。
@@ -483,7 +861,7 @@ class Controller(QObject):
             if task["segments"] and task["segments"][-1][1] is None and task["status"] == "done":
                 task["segments"][-1][1] = now_iso()
         if item is not None and item.get("task_id") == task_id:
-            for k in ("name", "game", "content", "note", "est_minutes", "icon"):
+            for k in ("name", "game", "content", "note", "est_minutes", "icon", "amount"):
                 if k in fields:
                     item[k] = fields[k]
             if any(k in fields for k in ("name", "game", "content", "est_minutes", "icon")):
@@ -523,20 +901,42 @@ class Controller(QObject):
     def merge(self, task, kind):
         shots = self.shots_of(task, kind)
         if not shots:
+            self.toast.emit("warn", f"还没有{kind}，先截一张再合并")
+            return None
+        valid = [s for s in shots if os.path.isfile(s.get("path") or "")]
+        missing = len(shots) - len(valid)
+        if not valid:
+            self.toast.emit("error", "合并失败：截图文件都已找不到（可能被移动或清理）")
             return None
         labels = [s["label"] or naming.default_label(kind, dt.datetime.fromisoformat(s["time"]))
-                  for s in shots]
-        out = os.path.join(task["folder"], f"合并_{kind}.png")
-        path = capture.merge_images([s["path"] for s in shots], labels, out)
-        if not path:
-            self.toast.emit("error", "合并失败：截图文件读不到")
+                  for s in valid]
+        folder = self._ensure_task_folder(task)
+        out = os.path.join(folder, f"合并_{kind}.png")
+        s = self.settings
+        parts = capture.merge_images_multi(
+            [x["path"] for x in valid], labels, out,
+            max_width=int(s.get("merge_width", 0) or 0),
+            auto_split=bool(s.get("merge_auto_split", True)),
+            max_height=int(s.get("merge_max_height", 8000) or 8000))
+        if not parts:
+            self.toast.emit("error", "合并失败：截图处理出错")
             return None
+        path = parts[0]
         task["merged_first" if kind == KIND_FIRST else "merged_last"] = path
+        task["merged_parts_" + ("first" if kind == KIND_FIRST else "last")] = parts
         self.store.save()
-        if self.settings["auto_copy_merged"] and capture.copy_image(path):
-            self.toast.emit("info", f"已合并 {len(shots)} 张{kind}并复制到剪贴板")
+        msg = f"已合并 {len(valid)} 张{kind}"
+        if len(parts) > 1:
+            msg += f"（超长拆成 {len(parts)} 张）"
+        if missing:
+            msg += f"，{missing} 张原图缺失未拼入"
+            self.toast.emit("warn", msg)
+        elif s["auto_copy_merged"]:
+            copied = capture.copy_image(path) if len(parts) == 1 else capture.copy_images_or_files(parts)
+            self.toast.emit("info", msg + ("并复制到剪贴板" if copied and len(parts) == 1 else
+                                            ("（多张文件已复制，可直接粘贴发送）" if copied else "")))
         else:
-            self.toast.emit("info", f"已合并 {len(shots)} 张{kind}")
+            self.toast.emit("info", msg)
         self.taskChanged.emit()
         self.changed.emit()
         return path
@@ -573,6 +973,105 @@ class Controller(QObject):
             self.store.save()
             self.changed.emit()
 
+    def clone_customer(self, cid):
+        """复制一个客户作为新客户（新 id、排在末尾），用于同游戏开新老板单。"""
+        src = self.store.customer(cid)
+        if not src:
+            return None
+        c = copy.deepcopy(src)
+        c["id"] = uid()
+        c["order"] = len(self.data["customers"])
+        c["enabled"] = True
+        c["created_at"] = now_iso()
+        self.data["customers"].append(c)
+        self._ensure_plan(self.today())
+        self.store.save()
+        self.changed.emit()
+        return c
+
+    # ---------- 计划复用 ----------
+    def copy_plan_items(self, src_day, dst_day, temp_only=True, dedup=True):
+        """把 src_day 未完成（todo / inprogress）的项复制到 dst_day，统一以 todo 临时项落位。返回复制数量。"""
+        src_day, dst_day = self._as_day(src_day), self._as_day(dst_day)
+        src_items = list(self.preview_plan(src_day)["items"])
+        dst_plan = self.plan(dst_day)
+        existing = {(it.get("name"), it.get("content"), it.get("game")) for it in dst_plan["items"]}
+        added = 0
+        for it in src_items:
+            if it.get("status") not in ("todo", "inprogress"):
+                continue
+            if temp_only and it.get("type") != "temp":
+                continue
+            key = (it.get("name"), it.get("content"), it.get("game"))
+            if dedup and key in existing:
+                continue
+            new = new_plan_item("temp", it.get("name"), it.get("game"), it.get("content"),
+                                it.get("est_minutes"), icon=it.get("icon"))
+            new["root_id"] = new["id"]
+            new["note"] = it.get("note") or ""
+            new["amount"] = it.get("amount")
+            dst_plan["items"].append(new)
+            existing.add(key)
+            added += 1
+        self.store.save()
+        self.changed.emit()
+        if added:
+            self.toast.emit("done", f"已复制 {added} 项到 {dst_day:%Y-%m-%d}")
+        else:
+            self.toast.emit("info", "没有可复制的项（来源为空或目标日期已有同名项）")
+        return added
+
+    def clone_item(self, d, item_id, dst_day=None):
+        """复制单项：dst_day 为 None 时克隆到今天列表末尾（「再来一单」），否则克隆到指定日期。"""
+        d = self._as_day(d)
+        _plan, src = self.store.plan_item(d.isoformat(), item_id)
+        if not src:
+            return None
+        dst_day = self._as_day(dst_day) if dst_day is not None else d
+        dst_plan = self.plan(dst_day)
+        new = new_plan_item("temp", src.get("name"), src.get("game"), src.get("content"),
+                            src.get("est_minutes"), icon=src.get("icon"))
+        new["root_id"] = new["id"]
+        new["note"] = src.get("note") or ""
+        new["amount"] = src.get("amount")
+        dst_plan["items"].append(new)
+        self.store.save()
+        self.changed.emit()
+        return new
+
+    # ---------- 网页视频控制 ----------
+    def _media_ctrl(self):
+        if self._media is None:
+            from .media_control import MediaController
+            self._media = MediaController(self)
+            self._media.feedback.connect(lambda lvl, text: self.toast.emit(lvl, text))
+        return self._media
+
+    def control_video(self, action):
+        s = self.settings
+        self._media_ctrl().control(
+            action,
+            seek_seconds=float(s.get("video_seek_seconds", 10) or 10),
+            target_app=s.get("video_target_app", "") or "",
+            toast_enabled=bool(s.get("video_show_toast", True)),
+            keyboard_fallback=bool(s.get("video_keyboard_fallback", True)))
+        return True
+
+    def refresh_video_sessions(self):
+        """后台线程列一次系统媒体会话，结果通过 videoSessionsFound 信号回到主线程。"""
+        def run():
+            from .media_control import PowerShellMediaWorker
+            try:
+                w = PowerShellMediaWorker()
+                try:
+                    resp = w.request({"cmd": "list", "seconds": 0, "app": ""})
+                finally:
+                    w.close()
+                self.videoSessionsFound.emit(resp.get("sessions") or [])
+            except Exception:
+                self.videoSessionsFound.emit([])
+        threading.Thread(target=run, name="gsmtc-list", daemon=True).start()
+
     # ---------- OBS ----------
     def _ensure_task_folder(self, task):
         if not task.get("folder"):
@@ -605,7 +1104,7 @@ class Controller(QObject):
     def toggle_record(self):
         if not self.obs:
             return
-        if self.obs.state == "recording":
+        if self.obs.state == STATE_RECORDING:
             self.obs.stop_record()
             return
         if self.obs.state != STATE_CONNECTED:
@@ -619,6 +1118,7 @@ class Controller(QObject):
                 self._ensure_task_folder(task)
             except OSError as e:
                 self.toast.emit("warn", f"任务文件夹创建失败：{e}")
+            self._check_disk_space(self.settings["root_path"])
             self.store.save()
         self.obs.start_record()
 
@@ -633,11 +1133,12 @@ class Controller(QObject):
             self._ensure_task_folder(task)
         except OSError:
             pass
+        self._check_disk_space(self.settings["root_path"])
         self.obs.start_record()
 
     def _maybe_stop_record(self, task):
         if (task.get("record_started_by_tool") and self.settings["obs_auto_stop"]
-                and self.obs and self.obs.state == "recording"):
+                and self.obs and self.obs.state == STATE_RECORDING):
             self.obs.stop_record()
 
     def _on_record_stopped(self, path):
@@ -653,7 +1154,7 @@ class Controller(QObject):
             self._archive_unattached(path)
 
     def _on_record_file(self, path):
-        if self.obs and self.obs.state == "recording" and path:
+        if self.obs and self.obs.state == STATE_RECORDING and path:
             if self._recording_task_id is None and self.current_task():
                 self._recording_task_id = self.current_task()["id"]      # OBS 里手动开录的，也归到当前任务
             task = self.store.task(self._recording_task_id) if self._recording_task_id else self.current_task()
@@ -722,6 +1223,8 @@ class Controller(QObject):
     # ---------- 数据重载 / 演示数据 ----------
     def reload(self):
         """从磁盘重新读数据并刷新全部界面状态（演示数据载入 / 恢复后调用）。"""
+        self._note_dirty = False
+        self._note_timer.stop()
         self.store.reload()
         self._day = self.today()
         self._recording_task_id = None
@@ -731,6 +1234,29 @@ class Controller(QObject):
         self.changed.emit()
         self.taskChanged.emit()
         self.overlay_changed.emit()
+        self.settingsReloaded.emit()
+
+    def restore_data_from(self, backup_path):
+        """从指定备份 JSON 恢复数据。返回 (ok, message)。当前数据会先自动备份，成功后重载全部状态。"""
+        try:
+            pre = self.store.restore_from_file(backup_path)
+        except Exception as e:
+            self.toast.emit("error", f"恢复备份失败：{e}")
+            return False, str(e)
+        self._note_dirty = False
+        self._note_timer.stop()
+        self._day = self.today()
+        self._recording_task_id = None
+        self.data["current"] = None
+        self._ensure_plan(self.today())
+        self.store.save()
+        self.changed.emit()
+        self.taskChanged.emit()
+        self.overlay_changed.emit()
+        self.settingsReloaded.emit()
+        msg = "已从备份恢复数据" + (f"（原数据已备份到 {os.path.basename(pre)}）" if pre else "")
+        self.toast.emit("done", msg)
+        return True, msg
 
     def load_demo(self):
         """把当前数据备份后换成一整套演示数据。返回 demo.install_demo 的信息。"""
@@ -767,3 +1293,4 @@ class Controller(QObject):
         task = self.current_task()
         if self.is_running():
             self.tick.emit()
+            self._check_overtime(task)

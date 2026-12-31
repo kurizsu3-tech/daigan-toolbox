@@ -241,8 +241,16 @@ class MainWindow(QMainWindow):
         self.through_btn.setCheckable(True)
         self.through_btn.setFixedHeight(34)
         assets.set_btn_icon(self.through_btn, "computer_mouse", 17)
-        self.through_btn.setToolTip("鼠标穿透：打开后点不到悬浮窗，鼠标直接点到游戏；再点一次关闭")
+        self.through_btn.setToolTip("鼠标穿透：打开后鼠标直接点到游戏；穿透时悬浮窗上的「穿透」按钮仍可点击关闭")
         self.through_btn.clicked.connect(self.toggle_through)
+        self.shot_btn = QToolButton()
+        self.shot_btn.setText("随时截图")
+        self.shot_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.shot_btn.setFixedHeight(34)
+        assets.set_btn_icon(self.shot_btn, "camera", 17)
+        self.shot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.shot_btn.clicked.connect(self.ctrl.shot_anywhere)
+        th.addWidget(self.shot_btn)
         th.addWidget(self.overlay_btn)
         th.addWidget(self.through_btn)
         v.addWidget(top)
@@ -299,12 +307,19 @@ class MainWindow(QMainWindow):
 
     def apply_settings(self, *_args):
         s = self._effective_settings()
+        key = s.get("hotkeys", {}).get("shot_any", "")
+        self.shot_btn.setToolTip(f"随时截图：手动框选后选择保存到哪个任务文件夹（{key or '可在设置里绑热键'}）")
         self.root.set_settings(s)
         self.tabs.set_motion_enabled(bool(s.get("motion_enabled", True)))
         self.side.setVisible(bool(s.get("show_art", True)))
         self.side.refresh()
 
     def show_page(self, key):
+        cur_w = self.stack.currentWidget()
+        if cur_w is self.settings_view and key != "settings" and hasattr(self.settings_view, "confirm_leave"):
+            if not self.settings_view.confirm_leave():
+                self.tabs.set_current("settings", emit=False)
+                return
         idx = [k for k, _t, _i in NAV].index(key)
         changed = self.stack.currentIndex() != idx
         self.stack.setCurrentIndex(idx)
@@ -364,6 +379,9 @@ class MainWindow(QMainWindow):
             self.overlay_btn.setChecked(self.overlay.isVisible())
 
     def closeEvent(self, e):
+        if not self.settings_view.confirm_leave():
+            e.ignore()
+            return
         if self.ctrl.settings["close_to_tray"]:
             e.ignore()
             self.hide()

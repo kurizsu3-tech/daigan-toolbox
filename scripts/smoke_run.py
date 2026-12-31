@@ -25,7 +25,7 @@ def run():
     os.close(fd)
     os.remove(path)
     store = Store(path)
-    store.set_settings({"obs_enabled": True})
+    store.set_settings({"obs_enabled": True, "onboarded": True})
     app, ctx = entry.create_app([], instance_name="daigan-toolbox-smoke", store=store)
     result = {}
     log = open(os.path.join(OUT, "smoke_result.txt"), "w", encoding="utf-8")
@@ -67,10 +67,23 @@ def run():
             hwnd = int(overlay.winId())
             result["display_font"] = assets.DISPLAY_FAMILY
             result["topmost_initial"] = bool(win32util.ex_style(hwnd) & 0x8)
+            import ctypes
+            import ctypes.wintypes as wt
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+            user32.SendMessageW.restype = wt.LPARAM
+
+            def hit_at(widget):
+                pt = widget.mapToGlobal(widget.rect().center())
+                lp = ((pt.y() & 0xFFFF) << 16) | (pt.x() & 0xFFFF)
+                return int(user32.SendMessageW(hwnd, 0x0084, 0, lp))
+
             overlay.set_click_through(True, persist=False, quiet=True)
-            result["click_through_on"] = bool(win32util.ex_style(hwnd) & 0x20)
+            result["click_through_on"] = overlay.click_through
+            result["through_btn_client_hit"] = hit_at(overlay.through_btn) == 1
+            result["body_passthrough_hit"] = hit_at(overlay.list_page.list) == -1
             overlay.set_click_through(False, persist=False, quiet=True)
-            result["click_through_off"] = not (win32util.ex_style(hwnd) & 0x20)
+            result["click_through_off"] = not overlay.click_through
             with overlay.below_others():
                 result["below_others_topmost_cleared"] = not (win32util.ex_style(hwnd) & 0x8)
             result["topmost_restored"] = bool(win32util.ex_style(hwnd) & 0x8)

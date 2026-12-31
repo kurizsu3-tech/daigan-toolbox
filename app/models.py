@@ -1,6 +1,18 @@
 """数据结构：全部用 JSON 友好的 dict，字段在这里集中定义。"""
 import datetime as dt
+import re
 import uuid
+
+_PRICE_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:元|块)?\s*$")
+
+
+def parse_price_number(text):
+    """把 '30' / '30元' 解析成金额数字；'30/月' 这类非纯单价文本返回 None。"""
+    m = _PRICE_NUM_RE.match(str(text or ""))
+    if not m:
+        return None
+    val = round(float(m.group(1)), 2)
+    return int(val) if val == int(val) else val
 
 
 def uid() -> str:
@@ -66,12 +78,15 @@ def new_plan_item(type_, name, game, content, est_minutes=None, source_id=None, 
         "root_id": None,              # 临时任务的最初 id，顺延去重用
         "note": "",
         "custom": False,              # 这一项被单独改过属性：总表刷新时不覆盖它
+        "amount": None,               # 本单金额（元），None = 未填写
     }
 
 
 def item_from_customer(c):
-    return new_plan_item("daily", c["name"], c["game"], c["content"],
-                         c.get("est_minutes"), c["id"], c.get("icon"))
+    it = new_plan_item("daily", c["name"], c["game"], c["content"],
+                       c.get("est_minutes"), c["id"], c.get("icon"))
+    it["amount"] = parse_price_number(c.get("price"))
+    return it
 
 
 def new_task(date_str, item):
@@ -83,6 +98,7 @@ def new_task(date_str, item):
         "type": item["type"],
         "name": item["name"], "game": item["game"], "content": item["content"],
         "est_minutes": item.get("est_minutes"),
+        "amount": item.get("amount"),
         "icon": item.get("icon"),
         "segments": [],               # [[start_iso, end_iso|None], ...]
         "status": "inprogress",       # inprogress | done | aborted

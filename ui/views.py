@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, 
 from app import capture, scheduler as S, timefmt
 from app.constants import KIND_FIRST, KIND_LAST
 from . import style as st
-from .dialogs import (CustomerDialog, ItemDialog, SegmentsDialog, TempTaskDialog, ask_choice, ask_date,
-                      ask_form, ask_minutes)
+from .dialogs import (CopyPlanDialog, CustomerDialog, ItemDialog, SegmentsDialog, TempTaskDialog, ask_choice,
+                      ask_date, ask_form, ask_minutes, ask_task_delete, parse_amount_text)
 from . import assets
 from .plan_list import PlanList
 from .shell import exec_menu, pick_save_path, ask_yes
@@ -120,6 +120,7 @@ class PlanView(Page):
         self.done_a = self.more_menu.addAction("标记完成", self.toggle_done)
         self.skip_a = self.more_menu.addAction("跳过 / 取消跳过", self.skip)
         self.more_menu.addAction("改预计用时…", lambda: self.edit_est())
+        self.reuse_a = self.more_menu.addAction("复用其它日期的未完成计划…", self.reuse_plan)
         self.more_menu.addSeparator()
         self.del_a = self.more_menu.addAction("从计划中删除", self.remove)
         self.more_btn.setMenu(self.more_menu)
@@ -168,7 +169,7 @@ class PlanView(Page):
         self.hint.setText("双击开始 · 拖动排序 · 右键更多" if is_today else
                           ("未来预览 · 到当天自动生效" if self.view_date > self.ctrl.today()
                            else "历史计划 · 只读"))
-        for w in (self.add_btn, self.start_a, self.edit_a, self.skip_a, self.done_a, self.del_a):
+        for w in (self.add_btn, self.start_a, self.edit_a, self.skip_a, self.done_a, self.del_a, self.reuse_a):
             w.setEnabled(is_today)
         self.list.set_read_only(not is_today)
         self.list.reload(plan)
@@ -234,6 +235,11 @@ class PlanView(Page):
         if self.view_date != self.ctrl.today():
             return
         add_temp_for(self, self.ctrl, self.view_date)
+
+    def reuse_plan(self):
+        values = CopyPlanDialog.run(self, self.view_date - dt.timedelta(days=1), self.view_date)
+        if values:
+            self.ctrl.copy_plan_items(*values)
 
 
 def add_temp_for(parent, ctrl, d):
@@ -374,6 +380,7 @@ class CustomersView(Page):
         c = self.ctrl.store.customer(cid)
         menu = QMenu(self)
         menu.addAction("修改属性…", lambda: self.edit(cid))
+        menu.addAction("复制为新客户", lambda: self.ctrl.clone_customer(cid))
         menu.addAction("启用" if not c.get("enabled", True) else "停用（不再自动加入计划）",
                        lambda: self.ctrl.set_customer_enabled(cid, not c.get("enabled", True)))
         menu.addSeparator()
@@ -577,9 +584,9 @@ class CalendarView(Page):
 # ---------------------------------------------------------------- 任务表
 class TasksView(Page):
     """每行一个任务。双击大部分单元格可以改；最左边勾选框直接标完成 / 取消完成。"""
-    COLS = ["✓", "日期", "客户", "游戏 · 内容", "类型", "时间", "有效用时", "状态", "首图", "尾图", "录像", "备注"]
-    C_DONE, C_DATE, C_NAME, C_GC, C_TYPE, C_SPAN, C_MINS, C_STATUS, C_FIRST, C_LAST, C_REC, C_NOTE = range(12)
-    INLINE = (C_NAME, C_NOTE)            # 直接在格子里改的文字列
+    COLS = ["✓", "日期", "客户", "游戏 · 内容", "类型", "时间", "有效用时", "金额", "状态", "首图", "尾图", "录像", "备注"]
+    C_DONE, C_DATE, C_NAME, C_GC, C_TYPE, C_SPAN, C_MINS, C_AMOUNT, C_STATUS, C_FIRST, C_LAST, C_REC, C_NOTE = range(13)
+    INLINE = (C_NAME, C_AMOUNT, C_NOTE)     # 直接在格子里改的文字列
 
     def __init__(self, ctrl):
         super().__init__(ctrl)
@@ -627,19 +634,12 @@ class TasksView(Page):
         self.table.itemChanged.connect(self._item_changed)
         hdr = self.table.horizontalHeader()
         hdr.setStretchLastSection(False)
-        hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(self.C_DONE, QHeaderView.ResizeMode.Fixed)
-        hdr.resizeSection(self.C_DONE, 36)
-        hdr.setSectionResizeMode(self.C_NAME, QHeaderView.ResizeMode.Interactive)
-        hdr.resizeSection(self.C_NAME, 90)
-        hdr.setSectionResizeMode(self.C_GC, QHeaderView.ResizeMode.Interactive)      # 游戏 · 内容
-        hdr.resizeSection(self.C_GC, 150)
-        hdr.setSectionResizeMode(self.C_SPAN, QHeaderView.ResizeMode.Interactive)   # 时间
-        hdr.resizeSection(self.C_SPAN, 118)
-        hdr.setSectionResizeMode(self.C_NOTE, QHeaderView.ResizeMode.Stretch)    # 备注
-        for col, w in ((self.C_FIRST, 58), (self.C_LAST, 58), (self.C_REC, 46)):   # 按钮列：定宽
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for col, w in ((self.C_DONE, 32), (self.C_DATE, 86), (self.C_NAME, 76), (self.C_GC, 128),
+                       (self.C_TYPE, 46), (self.C_SPAN, 104), (self.C_MINS, 76), (self.C_AMOUNT, 52),
+                       (self.C_STATUS, 50), (self.C_FIRST, 54), (self.C_LAST, 54), (self.C_REC, 44)):
             hdr.resizeSection(col, w)
+        hdr.setSectionResizeMode(self.C_NOTE, QHeaderView.ResizeMode.Stretch)    # 备注自适应剩余宽度
         v.addWidget(self.table, 1)
 
     def refresh(self):
@@ -698,6 +698,8 @@ class TasksView(Page):
             span.setToolTip(f"{main} {sub}".strip() or "双击填写时间")
             self._text(r, self.C_MINS, timefmt.fmt_minutes(mins), st.MUTED,
                        tip="由「时间」列算出，改时间就会变")
+            self._text(r, self.C_AMOUNT, f"{t['amount']:g}" if t.get("amount") is not None else "", None,
+                       editable=True, tip="双击填写本单金额（元），会自动汇总到下方收入统计")
             self._text(r, self.C_STATUS, STATUS_TEXT.get(t["status"], t["status"]), st.RED if aborted else (
                 st.GREEN if t["status"] == "done" else st.ACCENT_DK))
             for col in (self.C_FIRST, self.C_LAST, self.C_REC):
@@ -713,7 +715,11 @@ class TasksView(Page):
             h.addWidget(box, 0, Qt.AlignmentFlag.AlignCenter)
             self.table.setCellWidget(r, self.C_DONE, w)
         self._loading = False
-        self.summary.setText(f"{len(rows)} 条 · 用时合计 {timefmt.fmt_minutes(total_min)} · 双击格子可改")
+        plan_amt = sum(t.get("amount") or 0 for t in rows if t["status"] != "aborted")
+        done_amt = sum(t.get("amount") or 0 for t in rows if t["status"] == "done")
+        fmt = lambda v: f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"
+        self.summary.setText(f"{len(rows)} 条 · 用时 {timefmt.fmt_minutes(total_min)} · 金额 ¥{fmt(plan_amt)}（完成 ¥{fmt(done_amt)}）")
+        self.summary.setToolTip("金额单位：元。当前筛选范围内：金额合计不含「中断」单；「完成」金额只统计已完成的单")
 
     def _text(self, r, c, text, color=None, editable=False, tip=""):
         item = QTableWidgetItem(text or "")
@@ -744,6 +750,14 @@ class TasksView(Page):
             self.ctrl.update_task(t["id"], name=text)
         elif col == self.C_NOTE:
             self.ctrl.update_task(t["id"], note=text)
+        elif col == self.C_AMOUNT:
+            try:
+                amt = parse_amount_text(text)
+            except ValueError:
+                self.ctrl.toast.emit("warn", "本单金额请填数字（如 15 或 12.5），或留空")
+                self.reload()
+                return
+            self.ctrl.update_task(t["id"], amount=amt)
 
     def _double(self, r, c):
         t = self._task_at(r)
@@ -791,12 +805,25 @@ class TasksView(Page):
         a.triggered.connect(lambda: capture.open_path(folder))
         rec = t.get("record_path")
         a = menu.addAction("打开录像")
-        a.setEnabled(bool(rec))
+        a.setEnabled(bool(rec) and os.path.isfile(rec))
         a.triggered.connect(lambda: capture.open_path(rec))
         menu.addSeparator()
-        menu.addAction("重新合并首图", lambda: self.ctrl.merge(t, KIND_FIRST))
-        menu.addAction("重新合并尾图", lambda: self.ctrl.merge(t, KIND_LAST))
+        n1 = len([s for s in t["shots"] if s["kind"] == KIND_FIRST])
+        n2 = len([s for s in t["shots"] if s["kind"] == KIND_LAST])
+        label1 = "重新合并首图" if t.get("merged_first") else "合并首图"
+        label2 = "重新合并尾图" if t.get("merged_last") else "合并尾图"
+        a = menu.addAction(f"{label1}（{n1} 张）", lambda: self.ctrl.merge(t, KIND_FIRST))
+        a.setEnabled(n1 > 0)
+        a = menu.addAction(f"{label2}（{n2} 张）", lambda: self.ctrl.merge(t, KIND_LAST))
+        a.setEnabled(n2 > 0)
+        menu.addSeparator()
+        menu.addAction("删除任务记录…", lambda: self.delete_task(t))
         return menu
+
+    def delete_task(self, t):
+        ans = ask_task_delete(self, t)
+        if ans is not None:
+            self.ctrl.delete_task(t["id"], delete_files=bool(ans))
 
     def edit_attrs(self, t):
         """任务表里右键「修改属性」：改完同步回当天计划项；日常任务还能同时更新总表。"""
@@ -856,10 +883,12 @@ class TasksView(Page):
             return
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow(["日期", "客户", "游戏", "内容", "类型", "时间", "有效用时(分)", "状态", "录像", "备注", "文件夹"])
+            w.writerow(["日期", "客户", "游戏", "内容", "类型", "时间", "有效用时(分)", "本单金额(元)", "状态", "录像", "备注", "文件夹"])
             for t in rows:
                 main, sub = timefmt.format_segments(t["segments"])
                 w.writerow([t["date"], t["name"], t["game"], t["content"], "日常" if t["type"] == "daily" else "临时",
-                            f"{main} {sub}".strip(), timefmt.seg_seconds(t["segments"]) // 60, t["status"],
+                            f"{main} {sub}".strip(), timefmt.seg_seconds(t["segments"]) // 60,
+                            t.get("amount") if t.get("amount") is not None else "",
+                            STATUS_TEXT.get(t["status"], t["status"]),
                             t.get("record_path") or "", t.get("note", ""), t.get("folder") or ""])
         self.ctrl.toast.emit("info", f"已导出 {len(rows)} 条到 {path}")

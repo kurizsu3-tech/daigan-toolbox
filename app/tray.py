@@ -37,11 +37,9 @@ class Tray(QSystemTrayIcon):
     def _rebuild(self):
         menu = self._menu
         menu.clear()
-        menu.addAction("打开主窗口", self.win.show_normal)
+        menu.addAction("显示主界面", self.win.show_normal)
         menu.addAction("隐藏悬浮窗" if self.overlay.isVisible() else "显示悬浮窗",
                        lambda: self.overlay.setVisible(not self.overlay.isVisible()))
-        through = menu.addAction("鼠标穿透（开）" if self.overlay.click_through else "鼠标穿透（关）")
-        through.triggered.connect(lambda: self.overlay.toggle_click_through())
         menu.addSeparator()
         menu.addAction("退出", self._quit)
 

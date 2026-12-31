@@ -1,19 +1,33 @@
-"""对话框：临时任务、修改任务属性、选图标、改预计用时、截图标签、总表客户编辑、任务表各列的编辑。"""
+"""对话框：临时任务、修改任务属性、选图标、改预计用时、截图标签与保存位置、总表客户编辑、任务表各列的编辑。"""
 import datetime as dt
+import os
 import re
 
-from PySide6.QtCore import QDate, QSize, Qt, Signal
+from PySide6.QtCore import QDate, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QCalendarWidget, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QPushButton, QSpinBox, QStackedWidget, QPlainTextEdit, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QLineEdit, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QPlainTextEdit,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from app import scheduler as S, timefmt
 from app.models import new_schedule
 from . import assets
-from .shell import exec_dialog
+from .shell import exec_dialog, pick_dir
 
 LABEL_PRESETS = ["活动页面", "探索度", "贵重道具", "周本", "深渊", "日常", "体力"]
+
+
+def parse_amount_text(text):
+    """金额文本转数字：空返回 None；非数字或负数抛 ValueError。"""
+    s = (text or "").strip().replace("¥", "").replace("￥", "")
+    if not s:
+        return None
+    v = float(s)
+    if v < 0:
+        raise ValueError("金额不能为负数")
+    v = round(v, 2)
+    return int(v) if v == int(v) else v
 
 
 def _spin(low, high, suffix=""):
@@ -124,6 +138,8 @@ class ItemDialog(QDialog):
         self.est = _spin(0, 600, " 分钟")
         self.est.setSpecialValueText("不设预计用时")
         self.est.setValue(item.get("est_minutes") or 0)
+        self.amount = QLineEdit("" if item.get("amount") is None else f"{item['amount']:g}")
+        self.amount.setPlaceholderText("可选，单位：元，如 15 或 12.5")
         self.icon = IconField(assets.icon_for_item(item), item.get("icon") or "",
                               "临时" if item.get("type") == "temp" else "按内容")
         self.note = QLineEdit(item.get("note") or "")
@@ -131,22 +147,36 @@ class ItemDialog(QDialog):
         form.addRow("游戏", self.game)
         form.addRow("内容", self.content)
         form.addRow("预计用时", self.est)
+        form.addRow("本单金额", self.amount)
         form.addRow("图标", self.icon)
         form.addRow("备注", self.note)
         v.addLayout(form)
         self.sync = QCheckBox("同时更新总表里的这个客户（以后每天都用新属性）")
         self.sync.setVisible(item.get("type") == "daily" and bool(item.get("source_id")))
         v.addWidget(self.sync)
-        v.addWidget(QLabel("修改预计用时会立刻反映到「预计完成时间」。"))
+        self.amount_hint = QLabel("修改预计用时会立刻反映到「预计完成时间」；本单金额用于任务表的收入统计。")
+        self.amount_hint.setObjectName("muted")
+        v.addWidget(self.amount_hint)
         buttons = ok_cancel()
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._try_accept)
         buttons.rejected.connect(self.reject)
         v.addWidget(buttons)
+
+    def _try_accept(self):
+        try:
+            parse_amount_text(self.amount.text())
+        except ValueError:
+            self.amount_hint.setText("本单金额请填数字（如 15 或 12.5），或留空。")
+            self.amount_hint.setStyleSheet("color: #D97706;")
+            self.amount.setFocus()
+            return
+        self.accept()
 
     def values(self):
         return {"name": self.name.text().strip(), "game": self.game.currentText().strip(),
                 "content": self.content.text().strip(), "est_minutes": self.est.value() or None,
-                "icon": self.icon.icon(), "note": self.note.text().strip()}
+                "icon": self.icon.icon(), "note": self.note.text().strip(),
+                "amount": parse_amount_text(self.amount.text())}
 
     @staticmethod
     def edit(parent, item, games):
@@ -697,4 +727,264 @@ class CustomerDialog(QDialog):
         dlg = CustomerDialog(parent, games, customer)
         if exec_dialog(dlg) == QDialog.DialogCode.Accepted:
             return dlg.values()
+        return None
+
+
+class CopyPlanDialog(QDialog):
+    """把某天的未完成项复制到目标日期（默认昨天临时任务 → 今天）。"""
+
+    def __init__(self, parent, default_src, default_dst):
+        super().__init__(parent)
+        self.setWindowTitle("复用计划")
+        v = QVBoxLayout(self)
+        v.addWidget(_title("把哪一天没做完的复制过来"))
+        form = QFormLayout()
+        self.src = DateField(QDate.fromString(default_src.isoformat(), "yyyy-MM-dd"))
+        self.dst = DateField(QDate.fromString(default_dst.isoformat(), "yyyy-MM-dd"))
+        self.scope = QComboBox()
+        self.scope.addItem("只复制临时任务（未完成的）", True)
+        self.scope.addItem("复制全部未完成项（含日常，复制为临时项）", False)
+        self.dedup = QCheckBox("跳过目标日期里已有的同名同内容项")
+        self.dedup.setChecked(True)
+        form.addRow("来源日期", self.src)
+        form.addRow("复制到", self.dst)
+        form.addRow("复制范围", self.scope)
+        v.addLayout(form)
+        v.addWidget(self.dedup)
+        buttons = ok_cancel()
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        v.addWidget(buttons)
+
+    def pick(self):
+        return (dt.date.fromisoformat(self.src.date().toString("yyyy-MM-dd")),
+                dt.date.fromisoformat(self.dst.date().toString("yyyy-MM-dd")),
+                bool(self.scope.currentData()), self.dedup.isChecked())
+
+    @staticmethod
+    def run(parent, default_src, default_dst):
+        dlg = CopyPlanDialog(parent, default_src, default_dst)
+        if exec_dialog(dlg) == QDialog.DialogCode.Accepted:
+            return dlg.pick()
+        return None
+
+
+class CleanupDialog(QDialog):
+    """截图与录像磁盘清理：先预览会清理多少文件 / 多少空间，确认后全部移入回收站。"""
+
+    def __init__(self, parent, ctrl):
+        super().__init__(parent)
+        self.ctrl = ctrl
+        self._plan = None
+        self.setWindowTitle("清理截图与录像")
+        self.setMinimumWidth(560)
+        v = QVBoxLayout(self)
+        v.addWidget(_title("清理磁盘（全部移入回收站，误删可还原）"))
+        form = QFormLayout()
+        self.mode = QComboBox()
+        self.mode.addItem("清理 N 天前任务里的原图与录像（保留合并长图）", 0)
+        self.mode.addItem("把 N 天前的整个任务截图文件夹移入回收站", 1)
+        self.mode.addItem("清理不属于任何任务的孤儿截图文件夹", 2)
+        self.days = _spin(1, 3650, " 天前")
+        self.days.setValue(30)
+        form.addRow("清理方式", self.mode)
+        form.addRow("时间范围", self.days)
+        v.addLayout(form)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        self.info.setObjectName("muted")
+        v.addWidget(self.info)
+        note = QLabel("提示：清理后对应任务里的原图记录会同步移除（保留在合并长图里的内容不受影响）。磁盘预览在下方实时计算。")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        v.addWidget(note)
+        self.buttons = ok_cancel()
+        self.ok_btn = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn.setText("移入回收站")
+        self.buttons.accepted.connect(self._try_accept)
+        self.buttons.rejected.connect(self.reject)
+        v.addWidget(self.buttons)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self.refresh_preview)
+        self.mode.currentIndexChanged.connect(lambda _i: self._schedule())
+        self.days.valueChanged.connect(lambda _v: self._schedule())
+        self.refresh_preview()
+
+    def _schedule(self):
+        self.days.setEnabled(int(self.mode.currentData()) != 2)
+        self.info.setText("正在统计文件大小…")
+        self._timer.start()
+
+    def _preview(self):
+        mode = int(self.mode.currentData())
+        days = self.days.value()
+        self._plan = self.ctrl.scan_cleanup(mode, days)
+        n_files = len(self._plan["files"])
+        n_folders = len(self._plan["folders"])
+        mb = self._plan["bytes"] / (1024 ** 2)
+        self.info.setText(f"扫描到将清理：{n_files} 个文件、{n_folders} 个文件夹，合计约 {mb:,.1f} MB。")
+        self.ok_btn.setEnabled(bool(n_files or n_folders))
+
+    def refresh_preview(self):
+        self._preview()
+
+    def _try_accept(self):
+        if self._plan is None or not (self._plan["files"] or self._plan["folders"]):
+            return
+        if ask_yes(self, "确认清理", f"确定把扫描出的内容移入回收站吗？\n预计释放 {self._plan['bytes'] / (1024 ** 2):,.1f} MB。"):
+            self.accept()
+
+    @staticmethod
+    def run(parent, ctrl):
+        dlg = CleanupDialog(parent, ctrl)
+        if exec_dialog(dlg) == QDialog.DialogCode.Accepted and dlg._plan:
+            return ctrl.execute_cleanup(dlg._plan)
+        return None
+
+
+def ask_task_delete(parent, task):
+    """删除任务记录的三选一确认。返回 None=取消，False=只删记录保留文件，True=连文件一起移入回收站。"""
+    folder = task.get("folder") or "（还没生成文件夹）"
+    box = QMessageBox(parent)
+    box.setWindowTitle("删除任务记录")
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setText(f"确定删除「{task['date']} {task['name']} · {task['content']}」这条任务记录吗？")
+    box.setInformativeText(f"截图文件夹：{folder}\n「仅删记录」不会动磁盘上的截图和录像。")
+    b_keep = box.addButton("仅删记录（保留文件）", QMessageBox.ButtonRole.AcceptRole)
+    b_trash = box.addButton("连文件一起移入回收站", QMessageBox.ButtonRole.DestructiveRole)
+    box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is b_trash:
+        return True
+    if clicked is b_keep:
+        return False
+    return None
+
+
+class ShotTargetDialog(QDialog):
+    """随时截图后选择保存位置：预览截图，选任务文件夹或浏览其他文件夹，可附标签、复制到剪贴板。"""
+
+    def __init__(self, parent, ctrl, image):
+        super().__init__(parent)
+        self.ctrl = ctrl
+        self._image = image
+        self.setWindowTitle("保存截图到任务文件夹")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.setMinimumWidth(560)
+        self._options = ctrl.shot_target_options()
+        self._folder = self._options[0]["folder"] if self._options else self.ctrl.settings["root_path"]
+
+        v = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        self.preview = QLabel()
+        self.preview.setFixedSize(230, 140)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setStyleSheet("border: 1px solid #CFE3D7; border-radius: 8px; background: #F4F8F5;")
+        pm = QPixmap.fromImage(image)
+        if not pm.isNull():
+            self.preview.setPixmap(pm.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                             Qt.TransformationMode.SmoothTransformation))
+        top.addWidget(self.preview)
+
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.addWidget(_title("保存到哪个任务文件夹"))
+        row = QHBoxLayout()
+        self.combo = QComboBox()
+        for opt in self._options:
+            self.combo.addItem(opt["text"])
+        self.combo.addItem("浏览其他文件夹…（可新建文件夹）")
+        self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumContentsLength(24)
+        self.combo.activated.connect(self._on_activated)
+        self.combo.currentIndexChanged.connect(self._on_index_changed)
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(self.combo, 1)
+        row.addWidget(browse)
+        right.addLayout(row)
+        self.path_label = QLabel()
+        self.path_label.setWordWrap(True)
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.path_label.setObjectName("muted")
+        right.addWidget(self.path_label)
+        right.addStretch(1)
+        top.addLayout(right, 1)
+        v.addLayout(top)
+
+        form = QFormLayout()
+        self.label_edit = QLineEdit()
+        self.label_edit.setPlaceholderText("可选，如：活动页面 / 探索度（会写进文件名）")
+        form.addRow("文件名标签", self.label_edit)
+        v.addLayout(form)
+        self.copy_check = QCheckBox("同时复制到剪贴板")
+        v.addWidget(self.copy_check)
+        note = QLabel("关联任务时，截图也会出现在该任务的截图列表里（类型为「截图」，不影响首图 / 尾图合并，可右键改用途）。")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        v.addWidget(note)
+
+        buttons = ok_cancel()
+        self.ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn.setText("保存")
+        buttons.accepted.connect(self._try_accept)
+        buttons.rejected.connect(self.reject)
+        v.addWidget(buttons)
+        self._refresh_path()
+
+    def _on_activated(self, idx):
+        if idx == len(self._options):
+            self._browse()
+
+    def _on_index_changed(self, idx):
+        if 0 <= idx < len(self._options):
+            self._folder = self._options[idx]["folder"]
+        self._refresh_path()
+
+    def _browse(self):
+        start = self.folder() or self.ctrl.settings["root_path"]
+        picked = pick_dir(self, "选择截图保存文件夹（也可以新建一个）", start)
+        if picked:
+            self._folder = picked
+            # 如果浏览选的正是某个任务的文件夹，下拉框也同步选中它
+            key = os.path.normcase(os.path.abspath(picked))
+            for i, opt in enumerate(self._options):
+                if opt["key"] == key:
+                    self.combo.blockSignals(True)
+                    self.combo.setCurrentIndex(i)
+                    self.combo.blockSignals(False)
+                    break
+        self._refresh_path()
+
+    def _refresh_path(self):
+        folder = self.folder()
+        self.path_label.setText(f"保存位置：{folder}" if folder else "保存位置：（请选择任务或点「浏览…」选文件夹）")
+        self.ok_btn.setEnabled(bool(folder))
+
+    def _try_accept(self):
+        if self.folder():
+            self.accept()
+
+    def folder(self):
+        return self._folder
+
+    def label(self):
+        return self.label_edit.text().strip()
+
+    def copy_to_clipboard(self):
+        return self.copy_check.isChecked()
+
+    def selected_task(self):
+        """当前文件夹对应的任务（选任务或浏览到任务文件夹时都认），没有则返回 None。"""
+        folder = self.folder()
+        if not folder:
+            return None
+        key = os.path.normcase(os.path.abspath(folder))
+        for opt in self._options:
+            if opt["key"] == key:
+                return opt["task"]
         return None

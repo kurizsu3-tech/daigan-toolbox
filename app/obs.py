@@ -14,7 +14,7 @@ STATE_TEXT = {STATE_OFF: "OBS 未连接", STATE_CONNECTING: "OBS 连接中…", 
 
 MSG_NOT_RUNNING = ("连不上 OBS。请确认：① OBS 已经打开；② OBS 菜单「工具 → WebSocket 服务器设置」里"
                    "勾选了「启用 WebSocket 服务器」；③ 端口和工具箱设置里的一致（默认 {port}）。")
-MSG_AUTH_FAILED = "OBS 认证失败：密码不对。到「设置 → 录屏」里填 OBS 的 WebSocket 密码（OBS 没设密码就留空）。"
+MSG_AUTH_FAILED = "OBS 认证失败：密码不对。到「设置 → 截图与录屏」里填 OBS 的 WebSocket 密码（OBS 没设密码就留空）。"
 MSG_HANDSHAKE = "OBS 拒绝了连接（代码 {code}），请确认 OBS 版本不低于 28。"
 
 
@@ -44,6 +44,7 @@ class ObsClient(QObject):
         self._record_paused = False
         self._paused_at = None
         self._paused_total = 0.0
+        self._lost_recording_file = ""
         self._pending = {}
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -212,6 +213,8 @@ class ObsClient(QObject):
             self._emit_error(f"OBS 连接失败：{error}")
 
     def _on_close(self, ws, code, msg):
+        if self._state == STATE_RECORDING and self._current_file:
+            self._lost_recording_file = self._current_file
         self._record_started_at = None
         self._reset_paused()
         if code in (4002, 4003, 4004, 4005):      # obs-websocket 握手被拒：重试也没用，停下来让人处理
@@ -263,8 +266,17 @@ class ObsClient(QObject):
             self.disconnect()
 
     def _got_record_status(self, d):
-        if (d.get("requestStatus") or {}).get("result"):
-            self._on_record_state(d.get("responseData") or {})
+        if not (d.get("requestStatus") or {}).get("result"):
+            return
+        data = d.get("responseData") or {}
+        dur_ms = data.get("outputDuration") or 0
+        active = bool(data.get("outputActive"))
+        if active and self._record_started_at is None and dur_ms > 0:
+            self._record_started_at = time.time() - dur_ms / 1000.0
+        self._on_record_state(data)
+        lost, self._lost_recording_file = self._lost_recording_file, ""
+        if lost and (not active or (self._current_file and self._current_file != lost)):
+            self.recordStopped.emit(lost)
 
     def _on_record_state(self, ed):
         active = bool(ed.get("outputActive"))

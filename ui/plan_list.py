@@ -358,6 +358,8 @@ class PlanList(QListWidget):
             menu.addAction("取消跳过" if d["status"] == "skip" else "今天跳过",
                            lambda: self.ctrl.toggle_skip(day, d["id"]))
             menu.addAction("改预计用时…", lambda: self.estRequested.emit(d["id"]))
+        menu.addAction("再来一单（复制一份到列表末尾）", lambda: self.ctrl.clone_item(day, d["id"]))
+        menu.addAction("复制到明天", lambda: self.ctrl.clone_item(day, d["id"], day + dt.timedelta(days=1)))
         if d["status"] in ("todo", "skip", "aborted"):
             menu.addAction("从今天计划中删除", lambda: self.ctrl.remove_item(day, d["id"]))
         return menu

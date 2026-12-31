@@ -5,14 +5,15 @@ import shutil
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeySequence, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSlider,
-                               QSpinBox, QTabWidget, QVBoxLayout, QWidget)
+                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
+                               QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from app import capture, demo
 from app.autostart import is_autostart, set_autostart
 from app.constants import APP_NAME, DEFAULT_HOTKEYS, DATA_DIR, DATA_FILE, HOTKEY_LABELS, default_settings
 from . import assets
-from .shell import ask_yes, pick_dir, pick_save_path
+from .dialogs import CleanupDialog
+from .shell import ask_yes, pick_dir, pick_open_file, pick_save_path
 
 try:
     from .background import BG_PRESETS, custom_bg_dir
@@ -87,10 +88,13 @@ class KeyButton(QPushButton):
 
 
 class SettingsView(QWidget):
+    dirtyChanged = Signal(bool)
+
     def __init__(self, ctrl, hotkeys, obs):
         super().__init__()
         self.ctrl, self.hotkeys, self.obs = ctrl, hotkeys, obs
         self._loading = False
+        self._dirty = False
         self._bg_image = ""
         self._bg_preset = "meadow"
 
@@ -208,10 +212,34 @@ class SettingsView(QWidget):
         form.addRow("保存路径（按任务分文件夹）", row)
         self.screen = QComboBox()
         form.addRow("截屏范围", self.screen)
+        self.region_capture = QCheckBox("截图时手动框选区域（不勾选则直接截整屏；框选时支持跨屏拖拽）")
+        self.region_capture.setToolTip("开启后：截首图 / 过程截图 / 截尾图 会先框选区域（Enter 确认、Esc 取消）。\n"
+                                       "随时截图始终先框选，截完再选保存到哪个任务文件夹。")
         self.hide_overlay = QCheckBox("截图瞬间自动隐藏悬浮窗")
-        self.auto_copy = QCheckBox("合并长图后自动复制到剪贴板")
+        self.auto_copy = QCheckBox("合并长图后自动复制到剪贴板（拆成多张时自动改为复制多张文件）")
+        form.addRow("", self.region_capture)
         form.addRow("", self.hide_overlay)
         form.addRow("", self.auto_copy)
+        self.merge_width = QComboBox()
+        for text, w in (("原始宽度（不缩小）", 0), ("1920 px（清晰）", 1920), ("1440 px（推荐）", 1440),
+                        ("1280 px（省体积）", 1280), ("1080 px（轻便）", 1080)):
+            self.merge_width.addItem(text, w)
+        form.addRow("合并长图宽度", self.merge_width)
+        self.merge_auto_split = QCheckBox("合并长图超过最大高度时自动拆成多张，避免聊天软件压糊长图")
+        self.merge_max_height = QSpinBox()
+        self.merge_max_height.setRange(3000, 30000)
+        self.merge_max_height.setSingleStep(1000)
+        self.merge_max_height.setSuffix(" px")
+        form.addRow("", self.merge_auto_split)
+        form.addRow("单张合并图最大高度", self.merge_max_height)
+        self.min_free_disk_gb = QSpinBox()
+        self.min_free_disk_gb.setRange(0, 500)
+        self.min_free_disk_gb.setSuffix(" GB")
+        self.min_free_disk_gb.setSpecialValueText("关闭预警")
+        form.addRow("磁盘空间预警线", self.min_free_disk_gb)
+        clean_btn = QPushButton("清理旧截图 / 录像…（移入回收站）")
+        clean_btn.clicked.connect(self._open_cleanup)
+        form.addRow("", clean_btn)
         gv.addLayout(form)
         v.addWidget(g)
 
@@ -255,6 +283,40 @@ class SettingsView(QWidget):
         help_lab.setToolTip("密码留空表示 OBS 未设置密码；开启 OBS 控制后本工具可自动开始和停止录制。")
         gv.addWidget(help_lab)
         v.addWidget(g)
+
+        vg, vgv = _group("网页视频全局控制（浏览器内播放的视频）")
+        vform = QFormLayout()
+        self.video_seek_seconds = QSpinBox()
+        self.video_seek_seconds.setRange(1, 300)
+        self.video_seek_seconds.setSuffix(" 秒")
+        vform.addRow("前进 / 倒退步长", self.video_seek_seconds)
+        self.video_target_app = QComboBox()
+        self.video_target_app.setEditable(True)
+        self.video_target_app.addItem("自动（当前系统媒体会话）", "")
+        self.video_target_app.addItem("Google Chrome", "chrome")
+        self.video_target_app.addItem("Microsoft Edge", "msedge")
+        self.video_target_app.addItem("Firefox 火狐", "firefox")
+        vrefresh = QPushButton("列出当前会话")
+        vrefresh.clicked.connect(self._refresh_video_sessions_clicked)
+        vrow = QHBoxLayout()
+        vrow.addWidget(self.video_target_app, 1)
+        vrow.addWidget(vrefresh)
+        vform.addRow("控制哪个浏览器的视频", vrow)
+        self.video_show_toast = QCheckBox("控制成功后弹出提示条")
+        self.video_keyboard_fallback = QCheckBox("网页不支持直接拖进度时，用左右方向键兜底（每次 5 秒）")
+        vform.addRow("", self.video_show_toast)
+        vform.addRow("", self.video_keyboard_fallback)
+        vgv.addLayout(vform)
+        vtip = QLabel("原理：通过 Windows 系统媒体控制接口直接调浏览器视频，不需要把浏览器切到前台。\n"
+                      "默认热键：播放/暂停 Ctrl+Alt+Shift+K · 倒退 Ctrl+Alt+Shift+J · 前进 Ctrl+Alt+Shift+L（可在「热键」页修改）。")
+        vtip.setObjectName("muted")
+        vtip.setWordWrap(True)
+        vgv.addWidget(vtip)
+        self.video_sessions_lab = QLabel()
+        self.video_sessions_lab.setObjectName("muted")
+        self.video_sessions_lab.setWordWrap(True)
+        vgv.addWidget(self.video_sessions_lab)
+        v.addWidget(vg)
         v.addStretch(1)
         self.settings_tabs.addTab(page, "截图与录屏")
 
@@ -293,8 +355,14 @@ class SettingsView(QWidget):
         g, gv = _group("通用")
         self.autostart = QCheckBox("开机自动启动")
         self.close_to_tray = QCheckBox("关闭主窗口时缩到托盘（不退出）")
+        self.overtime_remind = QCheckBox("任务超过预计用时提醒一次（Toast 提示 + 系统提示音）")
         gv.addWidget(self.autostart)
         gv.addWidget(self.close_to_tray)
+        gv.addWidget(self.overtime_remind)
+        guide_btn = QPushButton("查看软件功能介绍…")
+        guide_btn.setToolTip("重新打开首次进入时的功能介绍（含网页视频控制说明）")
+        guide_btn.clicked.connect(self._open_guide)
+        gv.addWidget(guide_btn)
         form = QFormLayout()
         orow = QHBoxLayout()
         self.opacity = QSlider(Qt.Orientation.Horizontal)
@@ -314,7 +382,7 @@ class SettingsView(QWidget):
         v.addWidget(g)
 
         g, gv = _group("数据与备份")
-        data_path = QLabel(f"数据文件：{DATA_FILE}")
+        data_path = QLabel(f"数据文件：{self.ctrl.store.path}")
         data_path.setObjectName("muted")
         data_path.setWordWrap(True)
         data_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -324,8 +392,11 @@ class SettingsView(QWidget):
         b1.clicked.connect(lambda: capture.open_path(DATA_DIR))
         b2 = QPushButton("备份数据文件…")
         b2.clicked.connect(self._backup)
+        b3 = QPushButton("从备份恢复…")
+        b3.clicked.connect(self._restore_backup)
         drow.addWidget(b1)
         drow.addWidget(b2)
+        drow.addWidget(b3)
         drow.addStretch(1)
         gv.addLayout(drow)
         demo_note = QLabel("演示与测试操作前会自动备份；追加测试只新增带 [演示] 标记的客户与任务。")
@@ -361,13 +432,20 @@ class SettingsView(QWidget):
         self.reset_appearance_btn.clicked.connect(self._reset_appearance)
         bar.addWidget(self.reset_appearance_btn)
         bar.addStretch(1)
+        self.dirty_label = QLabel("● 有未保存的设置")
+        self.dirty_label.setStyleSheet("color: #D97706; font-weight: 600;")
+        self.dirty_label.setVisible(False)
         self.save_btn = QPushButton("保存设置")
         self.save_btn.setProperty("accent", True)
         self.save_btn.clicked.connect(self.apply)
+        bar.addWidget(self.dirty_label)
         bar.addWidget(self.save_btn)
         outer.addLayout(bar)
 
         self.load()
+        self._connect_dirty_signals()
+        self.ctrl.settingsReloaded.connect(self.load)
+        self.ctrl.videoSessionsFound.connect(self._fill_video_sessions)
 
     def select_tab(self, key):
         if key in TAB_KEYS:
@@ -390,8 +468,25 @@ class SettingsView(QWidget):
             cs = s["capture_screen"]
             self.screen.setCurrentIndex(0 if cs == "cursor" else int(cs) + 1)
             self.screen.blockSignals(False)
+            self.region_capture.setChecked(bool(s.get("region_capture", True)))
             self.hide_overlay.setChecked(s["hide_overlay_on_capture"])
             self.auto_copy.setChecked(s["auto_copy_merged"])
+            midx = self.merge_width.findData(int(s.get("merge_width", 0) or 0))
+            self.merge_width.setCurrentIndex(max(0, midx))
+            self.merge_auto_split.setChecked(bool(s.get("merge_auto_split", True)))
+            self.merge_max_height.setValue(int(s.get("merge_max_height", 8000) or 8000))
+            self.min_free_disk_gb.setValue(int(s.get("min_free_disk_gb", 5) or 0))
+            self.overtime_remind.setChecked(bool(s.get("overtime_remind", True)))
+            self.video_seek_seconds.setValue(int(s.get("video_seek_seconds", 10) or 10))
+            va = s.get("video_target_app", "") or ""
+            vidx = self.video_target_app.findData(va) if va else 0
+            if vidx >= 0:
+                self.video_target_app.setCurrentIndex(vidx)
+            else:
+                self.video_target_app.setCurrentIndex(0)
+                self.video_target_app.setEditText(va)
+            self.video_show_toast.setChecked(bool(s.get("video_show_toast", True)))
+            self.video_keyboard_fallback.setChecked(bool(s.get("video_keyboard_fallback", True)))
             self.obs_enabled.setChecked(s["obs_enabled"])
             self.obs_host.setText(s["obs_host"])
             self.obs_port.setValue(int(s["obs_port"]))
@@ -439,6 +534,7 @@ class SettingsView(QWidget):
         self._update_bg_label()
         self._refresh_demo_buttons()
         self.refresh()
+        self._set_dirty(False)
 
     def apply(self):
         cs = "cursor" if self.screen.currentIndex() <= 0 else str(self.screen.currentIndex() - 1)
@@ -446,8 +542,18 @@ class SettingsView(QWidget):
         values = {
             "root_path": self.root_path.text().strip() or self.ctrl.settings["root_path"],
             "capture_screen": cs,
+            "region_capture": self.region_capture.isChecked(),
             "hide_overlay_on_capture": self.hide_overlay.isChecked(),
             "auto_copy_merged": self.auto_copy.isChecked(),
+            "merge_width": int(self.merge_width.currentData() or 0),
+            "merge_auto_split": self.merge_auto_split.isChecked(),
+            "merge_max_height": self.merge_max_height.value(),
+            "min_free_disk_gb": self.min_free_disk_gb.value(),
+            "overtime_remind": self.overtime_remind.isChecked(),
+            "video_seek_seconds": self.video_seek_seconds.value(),
+            "video_target_app": (lambda d: "" if d == "" else (str(d) if d else self.video_target_app.currentText().strip()))(self.video_target_app.currentData()),
+            "video_show_toast": self.video_show_toast.isChecked(),
+            "video_keyboard_fallback": self.video_keyboard_fallback.isChecked(),
             "click_through": self.ctrl.settings.get("click_through", False),
             "obs_enabled": self.obs_enabled.isChecked(),
             "obs_host": self.obs_host.text().strip() or "127.0.0.1",
@@ -474,7 +580,7 @@ class SettingsView(QWidget):
             set_autostart(self.autostart.isChecked())
         except OSError as e:
             self.ctrl.toast.emit("warn", f"设置开机自启失败：{e}")
-        errors = self.hotkeys.register(values["hotkeys"])
+        errors = self.hotkeys.register(values["hotkeys"]) if self.hotkeys else {}
         self.key_errors.setText("；".join(f"{HOTKEY_LABELS[k]}：{v}" for k, v in errors.items()) if errors else "")
         if self.obs:
             self.obs.configure(values["obs_enabled"], values["obs_host"], values["obs_port"], values["obs_password"])
@@ -482,6 +588,7 @@ class SettingsView(QWidget):
         if hasattr(win, "clear_appearance_preview"):
             win.clear_appearance_preview()
         self.ctrl.overlay_changed.emit()
+        self._set_dirty(False)
         self.ctrl.toast.emit("info", "设置已保存" + ("（有热键没注册上）" if errors else ""))
 
     # ---------- 外观预览 ----------
@@ -516,6 +623,7 @@ class SettingsView(QWidget):
     def _emit_preview(self, *_args):
         if self._loading:
             return
+        self._mark_dirty()
         values = {
             "bg_preset": self._selected_bg_preset(),
             "bg_image": self._bg_image if self.bg_combo.currentData() == "custom" else "",
@@ -736,13 +844,108 @@ class SettingsView(QWidget):
         for action, combo in DEFAULT_HOTKEYS.items():
             self.key_buttons[action]._combo = combo
             self.key_buttons[action]._stop(combo)
+        self._mark_dirty()
 
     def _backup(self):
-        if not os.path.exists(DATA_FILE):
+        store_path = self.ctrl.store.path
+        if not os.path.exists(store_path):
             self.ctrl.toast.emit("warn", "还没有数据文件")
             return
         path = pick_save_path(self, "备份数据文件", os.path.join(
             os.path.expanduser("~"), f"{APP_NAME}-备份.json"), "JSON (*.json)")
         if path:
-            shutil.copyfile(DATA_FILE, path)
+            self.ctrl.flush_note()
+            shutil.copyfile(store_path, path)
             self.ctrl.toast.emit("info", f"已备份到 {path}")
+
+    def _restore_backup(self):
+        store_path = self.ctrl.store.path
+        start_dir = self.ctrl.store.backups_dir if os.path.isdir(self.ctrl.store.backups_dir) else os.path.dirname(store_path)
+        path = pick_open_file(self, "选择要恢复的备份文件", start_dir, "JSON (*.json)")
+        if not path:
+            return
+        if not ask_yes(self, "确认从备份恢复",
+                       f"将从备份恢复：\n{path}\n\n恢复前会自动把当前数据再备份一份到 backups 文件夹。\n"
+                       "恢复后任务、计划、设置、热键和 OBS 连接都会重新加载。确定继续？"):
+            return
+        self.ctrl.restore_data_from(path)
+
+    def _open_cleanup(self):
+        dlg = CleanupDialog(self, self.ctrl)
+        dlg.exec()
+
+    def _open_guide(self):
+        from .shell import exec_dialog
+        from .welcome import WelcomeDialog
+        exec_dialog(WelcomeDialog(self, self.ctrl))
+
+    def _refresh_video_sessions_clicked(self):
+        self.video_sessions_lab.setText("正在查询系统媒体会话…")
+        self.ctrl.refresh_video_sessions()
+
+    def _fill_video_sessions(self, sessions):
+        apps = []
+        for s in sessions or []:
+            app = (s or {}).get("app") if isinstance(s, dict) else None
+            if app and app not in apps:
+                apps.append(app)
+            if app:
+                short = app.lower()
+                if self.video_target_app.findData(short) < 0 and not any(
+                        self.video_target_app.itemText(i) == app for i in range(self.video_target_app.count)):
+                    self.video_target_app.addItem(app, app)
+        if sessions is None:
+            self.video_sessions_lab.setText("查询失败。")
+        elif apps:
+            self.video_sessions_lab.setText("当前系统媒体会话：" + "、".join(apps[:6]))
+        else:
+            self.video_sessions_lab.setText("当前还没有检测到媒体会话：先把网页视频播放一下再点「列出当前会话」。")
+
+    # ---------- 未保存提示 ----------
+    def _connect_dirty_signals(self):
+        for w in self.findChildren(QCheckBox):
+            w.toggled.connect(self._mark_dirty)
+        for w in self.findChildren(QLineEdit):
+            w.textChanged.connect(self._mark_dirty)
+        for w in self.findChildren(QComboBox):
+            w.currentIndexChanged.connect(self._mark_dirty)
+        for w in self.findChildren(QSpinBox):
+            w.valueChanged.connect(self._mark_dirty)
+        for w in self.findChildren(QSlider):
+            w.valueChanged.connect(self._mark_dirty)
+        for btn in self.key_buttons.values():
+            btn.changed.connect(self._mark_dirty)
+
+    def _set_dirty(self, on):
+        self._dirty = bool(on)
+        if hasattr(self, "dirty_label"):
+            self.dirty_label.setVisible(self._dirty)
+        self.dirtyChanged.emit(self._dirty)
+
+    def _mark_dirty(self, *_args):
+        if not self._loading and not self._dirty:
+            self._set_dirty(True)
+
+    def confirm_leave(self):
+        """离开设置页前调用。已保存 / 放弃修改 / 无修改返回 True；选择留在设置页返回 False。"""
+        if self._loading or not self._dirty:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("设置尚未保存")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("设置页有尚未保存的修改，离开前要保存吗？")
+        b_save = box.addButton("保存设置", QMessageBox.ButtonRole.AcceptRole)
+        b_disc = box.addButton("放弃修改", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("继续留在设置页", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is b_save:
+            self.apply()
+            return not self._dirty
+        if clicked is b_disc:
+            win = self.window()
+            if hasattr(win, "clear_appearance_preview"):
+                win.clear_appearance_preview()
+            self.load()
+            return True
+        return False

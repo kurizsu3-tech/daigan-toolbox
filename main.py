@@ -8,6 +8,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -21,6 +22,7 @@ from app.store import Store  # noqa: E402
 from app.tray import Tray  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 from ui.overlay import Overlay  # noqa: E402
+from ui.welcome import maybe_show_first_welcome  # noqa: E402
 from ui import assets, style as st  # noqa: E402
 from ui.widgets import Toast, logo_icon  # noqa: E402
 
@@ -59,6 +61,7 @@ def create_app(argv=None, instance_name=SINGLE_INSTANCE, store=None):
     ctrl.overlay = overlay
     win = MainWindow(ctrl, hotkeys, obs)
     win.set_overlay(overlay)
+    ctrl.main_window = win
     Toast.set_context(win, overlay)          # 提示优先显示在主窗口，主窗口隐藏才贴悬浮窗
     # 用 exit(0) 而不是 quit()：PySide6 在多个置顶小窗同时可见时 quit() 可能被吞掉，托盘「退出」会失效
     tray = Tray(ctrl, win, overlay, logo_icon(), quit_app=lambda: app.exit(0))
@@ -75,8 +78,19 @@ def create_app(argv=None, instance_name=SINGLE_INSTANCE, store=None):
         log.log_error(f"热键注册失败：{errors}")
     hotkeys.triggered.connect(lambda action: dispatch(ctrl, overlay, action))
 
+    def apply_runtime_settings():
+        s = ctrl.settings
+        hk_map = {k: v for k, v in s["hotkeys"].items() if k in HOTKEY_LABELS}
+        errs = hotkeys.register(hk_map)
+        obs.configure(s["obs_enabled"], s["obs_host"], s["obs_port"], s["obs_password"])
+        if errs:
+            log.log_error(f"热键注册失败：{errs}")
+    ctrl.settingsReloaded.connect(apply_runtime_settings)
+    app.aboutToQuit.connect(lambda: ctrl._media is not None and ctrl._media.shutdown())
+
     overlay.show()
     win.show()
+    QTimer.singleShot(600, lambda: maybe_show_first_welcome(ctrl, win))
 
     def activate():
         win.show_normal()
@@ -105,6 +119,14 @@ def dispatch(ctrl, overlay, action):
         ctrl.take_shot(KIND_MID)
     elif action == "shot_last":
         ctrl.take_shot(KIND_LAST)
+    elif action == "shot_any":
+        ctrl.shot_anywhere()
+    elif action == "video_toggle":
+        ctrl.control_video("toggle")
+    elif action == "video_back":
+        ctrl.control_video("back")
+    elif action == "video_forward":
+        ctrl.control_video("forward")
     elif action == "finish":
         step = ctrl.step
         if step in (STEP_WORK, STEP_LAST):

@@ -1,9 +1,10 @@
 """悬浮窗：常驻屏幕上方的竖向小面板。列表模式显示当日计划，点"开始"后切到单任务模式。
 主操作按钮永远在最下方；弹对话框 / 菜单时临时取消置顶，避免挡住它们。"""
+import ctypes.wintypes as wintypes
 import datetime as dt
 from contextlib import contextmanager
 
-from PySide6.QtCore import QSize, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QSize, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QPushButton, QStackedWidget, QToolButton, QVBoxLayout, QWidget, QSizePolicy)
@@ -15,7 +16,7 @@ from . import assets, style as st
 from .dialogs import ItemDialog, TempTaskDialog, ask_label, ask_minutes
 from .plan_list import ROW_H, PlanList
 from .record_bar import RecordBar
-from .shell import exec_menu, set_overlay
+from .shell import ask_yes, exec_menu, set_overlay
 from .widgets import StripedProgress, Toast
 
 WIDTH = 360
@@ -77,15 +78,31 @@ class DragHeader(QFrame):
         w, h = self.width(), self.height()
         r = QRectF(1, 1, w - 2, h - 2)
         path = QPainterPath()
-        if self._overlay._collapsed:
-            path.addRoundedRect(r, 13, 13)
-        else:
-            path.addRoundedRect(QRectF(r.x(), r.y(), r.width(), r.height() + 14), 13, 13)
+        path.addRoundedRect(QRectF(r.x(), r.y(), r.width(), r.height() + 14), 13, 13)
         grad = QLinearGradient(0, 0, 0, h)
         grad.setColorAt(0, QColor("#E5F3EB"))
         grad.setColorAt(1, QColor("#F2FAF5"))
         p.fillPath(path, grad)
         p.end()
+
+
+class _ClickBox(QWidget):
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("clickPill")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setStyleSheet("#clickPill { background: transparent; border-radius: 7px; }"
+                           "#clickPill:hover { background: rgba(67, 165, 125, 32); }")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(28)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
 
 
 class StepRow(QWidget):
@@ -248,6 +265,10 @@ class TaskPage(QWidget):
         self.abort_btn.clicked.connect(ctrl.abort)
         lrow.addWidget(self.back_link)
         lrow.addWidget(self.to_work_link)
+        self.any_shot_link = _flat(QPushButton("随时截图"))
+        self.any_shot_link.setToolTip(_hint(ctrl, "shot_any"))
+        self.any_shot_link.clicked.connect(ctrl.shot_anywhere)
+        lrow.addWidget(self.any_shot_link)
         lrow.addStretch(1)
         lrow.addWidget(self.abort_btn)
         self.links = QWidget()
@@ -363,7 +384,15 @@ class TaskPage(QWidget):
         menu.addSeparator()
         menu.addAction("打开文件", lambda: capture.open_path(shot["path"]))
         menu.addAction("删除这条记录（不删文件）", lambda: self.ctrl.remove_shot(task["id"], idx))
+        menu.addAction("删除截图文件（移入回收站）", lambda: self._delete_shot_file(idx))
         exec_menu(menu, self.shots.viewport().mapToGlobal(pos))
+
+    def _delete_shot_file(self, idx):
+        task = self.ctrl.current_task()
+        if not task or not (0 <= idx < len(task["shots"])):
+            return
+        if ask_yes(self.overlay, "删除截图文件", "确定把这个截图文件移入回收站吗？（误删可从回收站还原）"):
+            self.ctrl.remove_shot(task["id"], idx, delete_file=True)
 
     def _edit_label(self, idx):
         task = self.ctrl.current_task()
@@ -497,7 +526,11 @@ class ListPage(QWidget):
         self.footer.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         self.add_btn = _secondary(QPushButton("临时任务"), "plus")
         self.add_btn.clicked.connect(self.add_temp)
+        self.any_shot_btn = _secondary(QPushButton("随时截图"), "camera")
+        self.any_shot_btn.setToolTip(_hint(ctrl, "shot_any"))
+        self.any_shot_btn.clicked.connect(ctrl.shot_anywhere)
         bottom.addWidget(self.footer, 1)
+        bottom.addWidget(self.any_shot_btn)
         bottom.addWidget(self.add_btn)
         v.addLayout(bottom)
 
@@ -525,8 +558,8 @@ class ListPage(QWidget):
         done = sum(1 for it in plan["items"] if it["status"] == "done")
         running = sum(1 for it in plan["items"] if it["status"] == "inprogress")
         temp = sum(1 for it in plan["items"] if it["type"] == "temp")
-        self.footer.setText(f"已完成 {done}/{n}" + (f" · 进行中 {running}" if running else "")
-                            + (f" · 临时 {temp}" if temp else ""))
+        self.footer.setText(f"已完成 {done}/{n}")
+        self.footer.setToolTip(f"进行中 {running} · 临时任务 {temp}")
 
     def on_tick(self):
         self.list.tick_eta()
@@ -560,6 +593,48 @@ class Overlay(QWidget):
 
         self.header = DragHeader(self)
         lay.addWidget(self.header)
+
+        # 折叠时显示的紧凑状态条：点击计时区暂停/继续计时、点击录制区暂停/继续录制（穿透模式下不拦截鼠标）
+        self.collapsed_bar = QWidget(self.body)
+        self.collapsed_bar.setFixedHeight(34)
+        cb = QHBoxLayout(self.collapsed_bar)
+        cb.setContentsMargins(10, 0, 10, 6)
+        cb.setSpacing(6)
+
+        self.coll_timer_box = _ClickBox(self.collapsed_bar)
+        tb_lay = QHBoxLayout(self.coll_timer_box)
+        tb_lay.setContentsMargins(5, 0, 8, 0)
+        tb_lay.setSpacing(5)
+        self.coll_task_icon = QLabel()
+        self.coll_task_icon.setPixmap(assets.pixmap("stopwatch", 15))
+        self.coll_task_icon.setFixedSize(16, 16)
+        self.coll_task_icon.setStyleSheet("background: transparent;")
+        self.coll_time_label = QLabel("00:00")
+        self.coll_time_label.setFont(st.font(13, True))
+        self.coll_time_label.setStyleSheet(f"color: {st.INK.name()}; background: transparent;")
+        self.coll_state_label = QLabel()
+        self.coll_state_label.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px; background: transparent;")
+        for lab in (self.coll_task_icon, self.coll_time_label, self.coll_state_label):
+            lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        tb_lay.addWidget(self.coll_task_icon)
+        tb_lay.addWidget(self.coll_time_label)
+        tb_lay.addWidget(self.coll_state_label)
+
+        self.coll_rec_box = _ClickBox(self.collapsed_bar)
+        rb_lay = QHBoxLayout(self.coll_rec_box)
+        rb_lay.setContentsMargins(6, 0, 6, 0)
+        self.coll_rec_label = QLabel()
+        self.coll_rec_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        rb_lay.addWidget(self.coll_rec_label)
+
+        self.coll_timer_box.clicked.connect(self._collapsed_timer_clicked)
+        self.coll_rec_box.clicked.connect(self._collapsed_rec_clicked)
+        cb.addWidget(self.coll_timer_box)
+        cb.addStretch(1)
+        cb.addWidget(self.coll_rec_box)
+        self.collapsed_bar.setVisible(False)
+        lay.addWidget(self.collapsed_bar)
+
         self.content = QWidget()
         lay.addWidget(self.content)
         cl = QVBoxLayout(self.content)
@@ -585,7 +660,7 @@ class Overlay(QWidget):
         self.through_btn.setText("穿透")
         self.through_btn.setCheckable(True)
         self.through_btn.setFixedWidth(46)
-        self.through_btn.setToolTip("鼠标穿透：打开后点不到悬浮窗（再点或按热键关闭）")
+        self.through_btn.setToolTip("鼠标穿透：打开后鼠标直接点到游戏，但「穿透」按钮本身仍可点击，点它直接关回来")
         self.through_btn.toggled.connect(lambda on: self.set_click_through(on))
         self.add_btn = QToolButton()
         self.add_btn.setProperty("onDark", True)
@@ -648,6 +723,28 @@ class Overlay(QWidget):
         p.drawPath(path)
         p.end()
 
+    def nativeEvent(self, event_type, message):
+        """鼠标穿透开启时用 WM_NCHITTEST 做选择性穿透：只有「穿透」按钮收鼠标，其它位置全部透到下层窗口。"""
+        if event_type == b"windows_generic_MSG" and self._click_through and self.isVisible():
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == win32util.WM_NCHITTEST and int(msg.lParam) != -1:
+                lp = int(msg.lParam)
+                x = lp & 0xFFFF
+                y = (lp >> 16) & 0xFFFF
+                if x >= 0x8000:
+                    x -= 0x10000
+                if y >= 0x8000:
+                    y -= 0x10000
+                local = self.mapFromGlobal(QPoint(x, y))
+                can_click_btn = (not self._hidden and self.through_btn.isVisible()
+                                 and self.through_btn.isEnabled() and self._below_depth == 0)
+                if can_click_btn:
+                    r = QRect(self.through_btn.mapTo(self, QPoint(0, 0)), self.through_btn.size())
+                    if r.contains(local):
+                        return True, win32util.HTCLIENT
+                return True, win32util.HTTRANSPARENT
+        return False, 0
+
     def apply_opacity(self):
         self._opacity = float(self.ctrl.settings["overlay_opacity"])
         if not self._hidden:
@@ -662,11 +759,11 @@ class Overlay(QWidget):
         if self._collapsed:
             self.collapse_btn.setText("展开")
             assets.set_btn_icon(self.collapse_btn, "ui/chevron_down", 14)
-            self.collapse_btn.setToolTip("展开悬浮窗（双击顶栏也可以）")
+            self.collapse_btn.setToolTip("展开悬浮窗（双击顶栏或状态条也可以）")
         else:
             self.collapse_btn.setText("收起")
             assets.set_btn_icon(self.collapse_btn, "ui/chevron_up", 14)
-            self.collapse_btn.setToolTip("收起悬浮窗（只保留顶栏，双击顶栏也可以）")
+            self.collapse_btn.setToolTip("收起悬浮窗（保留顶栏、用时和录制状态）")
 
     def toggle_collapse(self):
         self.set_collapsed(not self._collapsed)
@@ -730,16 +827,21 @@ class Overlay(QWidget):
 
     def set_click_through(self, on, persist=True, quiet=False):
         self._click_through = bool(on)
-        win32util.set_click_through(int(self.winId()), self._click_through)
+        # 不用整窗 WS_EX_TRANSPARENT（会让「穿透」按钮也点不到），改用 nativeEvent 的 WM_NCHITTEST 选择性穿透
+        win32util.set_click_through(int(self.winId()), False)
         self.through_btn.blockSignals(True)
         self.through_btn.setChecked(self._click_through)
         self.through_btn.blockSignals(False)
+        self.through_btn.setToolTip(
+            "鼠标穿透已开启：鼠标直接点到游戏；直接点击此按钮（或按热键）即可关闭穿透"
+            if self._click_through else
+            "鼠标穿透：打开后鼠标直接点到游戏，但「穿透」按钮本身仍可点击，点它直接关回来")
         if persist:
             self.ctrl.store.set_settings({"click_through": self._click_through})
         self.clickthroughChanged.emit(self._click_through)
         if not quiet:
             if self._click_through:
-                Toast.show_message("warn", f"鼠标穿透已打开，按 {self.ctrl.settings['hotkeys'].get('toggle_clickthrough', '热键')} 或用托盘菜单关闭", self)
+                Toast.show_message("warn", f"鼠标穿透已打开：直接点右上角「穿透」按钮或按热键 {self.ctrl.settings['hotkeys'].get('toggle_clickthrough', '')} 关闭", self)
             else:
                 Toast.show_message("done", "鼠标穿透已关闭", self)
         self.ensure_topmost()
@@ -761,6 +863,8 @@ class Overlay(QWidget):
 
     def _on_tick(self):
         self.task_page.on_tick()
+        if self._collapsed:
+            self._update_collapsed_bar()
         self._ticks += 1
         if self._ticks % 15 == 0:          # 预计完成时间跟着"现在"走
             self.list_page.list.tick_eta()
@@ -780,12 +884,13 @@ class Overlay(QWidget):
         self.add_btn.setVisible(not task and not self._collapsed)
         self.content.setVisible(not self._collapsed)
         self.pages.setVisible(not self._collapsed)
+        self.collapsed_bar.setVisible(self._collapsed)
         self.update_record()
         self._adjust_height()
 
     def _adjust_height(self):
         if self._collapsed:
-            h = self.header.height() or 42
+            h = (self.header.height() or 42) + 34
         else:
             h = self.header.sizeHint().height() + 10 + 12
             # 用 layout 的实时尺寸：子控件刚显隐时 QWidget.sizeHint 还是旧值
@@ -800,12 +905,72 @@ class Overlay(QWidget):
     def update_record(self):
         """内嵌录制条：就绪 = 浅绿白底；没连上 = 浅灰绿；录制中 = 红色计时；暂停 = 深灰。"""
         obs = self.ctrl.obs
+        self._update_collapsed_bar()
         if not obs:
             self.rec_bar.hide()
             return
         self.rec_bar.show()
         self.rec_bar.set_state(obs.state, obs.record_seconds, obs.record_paused,
                                f"OBS {obs.state_text} · 点击开始 / 停止录制")
+
+    def _collapsed_timer_clicked(self):
+        if self._click_through:
+            return
+        self.ctrl.toggle_pause()
+
+    def _collapsed_rec_clicked(self):
+        if self._click_through:
+            return
+        obs = self.ctrl.obs
+        if obs and obs.state == "recording":
+            if obs.record_paused:
+                obs.resume_record()
+            else:
+                obs.pause_record()
+        else:
+            self.ctrl.toggle_record()
+
+    def _update_collapsed_bar(self):
+        if not hasattr(self, "collapsed_bar"):
+            return
+        ctrl = self.ctrl
+        task = ctrl.current_task()
+        secs = ctrl.elapsed_seconds() if task else 0
+        self.coll_time_label.setText(timefmt.fmt_clock(secs))
+        if not task:
+            state_txt = "未选任务"
+            timer_tip = "当前没有进行中的任务（计时不可用）"
+        else:
+            started = bool(task.get("segments"))
+            running = ctrl.is_running()
+            state_txt = "计时中" if running else ("已暂停" if started else "未计时")
+            action = "暂停" if running else "继续"
+            timer_tip = f"当前任务：{task['name']} · {task.get('content') or ''}\n点击此处{action}计时（联动录制）"
+        self.coll_state_label.setText(state_txt)
+        self.coll_timer_box.setToolTip(timer_tip)
+
+        obs = ctrl.obs
+        is_rec = bool(obs and obs.state == "recording")
+        if not obs:
+            rec_txt, color = "录制不可用", st.MUTED.name()
+        elif is_rec and obs.record_paused:
+            rec_txt, color = f"● 录制暂停 {timefmt.fmt_clock(obs.record_seconds)}", "#D97706"
+        elif is_rec:
+            rec_txt, color = f"● 录制中 {timefmt.fmt_clock(obs.record_seconds)}", "#DC4C4C"
+        elif obs.state == "connected":
+            rec_txt, color = "未录制", st.DIM.name()
+        elif obs.state == "connecting":
+            rec_txt, color = "OBS 连接中…", st.MUTED.name()
+        else:
+            rec_txt, color = "OBS 未连接", st.MUTED.name()
+        self.coll_rec_label.setText(rec_txt)
+        if is_rec:
+            rec_tip = "点击继续录制" if obs.record_paused else "点击暂停录制"
+        else:
+            rec_tip = "点击开始录制（OBS 连接就绪时）" if obs and obs.state == "connected" else f"OBS 当前状态：{obs.state_text if obs else '不可用'}"
+        self.coll_rec_box.setToolTip(rec_tip)
+        weight = "700" if is_rec else "400"
+        self.coll_rec_label.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: {weight}; background: transparent;")
 
     # ---------- 改属性 ----------
     def edit_item(self, item_id, day=None):

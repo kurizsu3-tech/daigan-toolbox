@@ -463,12 +463,13 @@ class TestCollapseAndRecordBar(unittest.TestCase):
             ov._topmost_timer.timeout.emit()
             self.assertEqual(calls[-1][1], True)
 
-            # 折叠：只剩顶栏，没有白底留白；内嵌录制条跟着内容隐藏
+            # 折叠：顶栏 + 紧凑状态条（任务用时 + 录制状态），不留空白；内嵌录制条跟着内容隐藏
             ov.toggle_collapse()
             app.processEvents()
-            self.assertEqual(ov.height(), 42)
-            self.assertEqual(ov.height(), ov.header.height())
+            self.assertEqual(ov.height(), 42 + 34)
+            self.assertEqual(ov.height(), ov.header.height() + ov.collapsed_bar.height())
             self.assertFalse(ov.content.isVisible())
+            self.assertTrue(ov.collapsed_bar.isVisible())
             self.assertFalse(ov.add_btn.isVisible())
             self.assertFalse(ov.rec_bar.isVisible())
             self.assertEqual(ov.collapse_btn.text(), "展开")

@@ -44,7 +44,7 @@ class TestFlow(unittest.TestCase):
         self.ctrl.boot()
         self.ctrl.overlay = FakeOverlay()
         self.root = tempfile.mkdtemp()
-        self.store.set_settings({"root_path": self.root, "auto_copy_merged": False})
+        self.store.set_settings({"root_path": self.root, "auto_copy_merged": False, "region_capture": False})
         self._grab = capture.grab_screen
         self._pick = capture.pick_screen
         capture.grab_screen = lambda screen: QImage(320, 180, QImage.Format.Format_RGB32)

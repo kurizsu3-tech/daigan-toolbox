@@ -46,6 +46,14 @@ def pick_save_path(parent, title, start, name_filter):
     return ""
 
 
+def pick_open_file(parent, title, start="", name_filter=""):
+    dlg = QFileDialog(parent, title, start, name_filter)
+    dlg.setFileMode(QFileDialog.FileMode.ExistingFile)
+    if exec_dialog(dlg) == QFileDialog.DialogCode.Accepted:
+        return dlg.selectedFiles()[0]
+    return ""
+
+
 def ask_text(parent, title, label, text=""):
     dlg = QInputDialog(parent)
     dlg.setWindowTitle(title)
