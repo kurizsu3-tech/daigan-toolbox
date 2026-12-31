@@ -1,0 +1,8 @@
+PySide6==6.12.1
+websocket-client>=1.8
+# 打包用
+pyinstaller>=6.16
+# 仅测试用（模拟 OBS 服务端）
+websockets>=13
+# 仅开发用（生成免费立绘素材）
+Pillow>=10

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+preview/
+build/
+dist/
+demo/
+release/
+*.spec.bak
+.pip-install.log
+*.log
+.venv/
+venv/
+.idea/
+.vscode/
+.pytest_cache/
+.publish_result.json
