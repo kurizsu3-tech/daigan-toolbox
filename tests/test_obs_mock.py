@@ -21,7 +21,6 @@ except ImportError:  # 老版本
     from websockets import serve  # type: ignore
 
 app = QCoreApplication.instance() or QCoreApplication([])
-PORT = 4456
 
 
 def expected_auth(password, salt, challenge):
@@ -41,33 +40,62 @@ class MockObs:
         self.out_path = os.path.join(tempfile.gettempdir(), "代肝工具箱_mock_录像.mkv")
         self.loop = None
         self.server = None
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.port = None
+        self.thread = None
+        self._ready = threading.Event()
+        self._stop_event = None
 
     def _run(self):
-        async def main():
-            async with serve(self._handler, "127.0.0.1", PORT):
-                self.server = asyncio.current_task()
-                await asyncio.Event().wait()
-        self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
+        loop = asyncio.new_event_loop()
+        self.loop = loop
+        asyncio.set_event_loop(loop)
         try:
-            self.loop.run_until_complete(main())
-        except asyncio.CancelledError:
+            loop.run_until_complete(self._serve())
+        except Exception:
             pass
+        finally:
+            try:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            loop.close()
+            if self.loop is loop:
+                self.loop = None
+
+    async def _serve(self):
+        self._stop_event = asyncio.Event()
+        try:
+            # port=0 让系统分配空闲端口，彻底避免固定 4456 端口占用冲突
+            async with serve(self._handler, "127.0.0.1", 0) as srv:
+                self.server = srv
+                self.port = srv.sockets[0].getsockname()[1]
+                self._ready.set()                 # 监听 socket 已就绪后才放行客户端连接
+                await self._stop_event.wait()
+        except Exception:
+            self._ready.set()
+            raise
 
     def start(self):
+        self.thread = threading.Thread(target=self._run, name="mock-obs", daemon=True)
         self.thread.start()
-        for _ in range(50):
-            if self.loop and self.loop.is_running():
-                return
-            time.sleep(0.05)
+        self._ready.wait(timeout=10)
+        if not self.port:
+            self.thread.join(timeout=2)
+            raise RuntimeError("MockObs 服务启动失败：监听端口未就绪")
 
     def stop(self):
-        if self.loop:
-            for t in asyncio.all_tasks(self.loop):
-                t.cancel()
-            self.loop.call_soon_threadsafe(lambda: None)
-            self.thread.join(timeout=3)
+        loop, ev = self.loop, self._stop_event
+        if loop and ev is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except Exception:
+                pass
+        if self.thread is not None:
+            self.thread.join(timeout=6)
 
     async def _send(self, ws, op, d):
         await ws.send(json.dumps({"op": op, "d": d}))
@@ -111,23 +139,25 @@ class MockObs:
                         continue
                     elif rt == "PauseRecord":
                         ok = self.recording and not self.paused
+                        if ok:
+                            self.paused = True      # 先改 mock 状态再回响应，避免客户端收到响应时读到旧状态
                         data = {}
                         await self._send(ws, 7, {"requestType": rt, "requestId": rid,
                                                  "requestStatus": {"result": ok, "code": "" if ok else 520},
                                                  "responseData": data})
                         if ok:
-                            self.paused = True
                             await self._event(ws, "RecordStateChanged",
                                               {"outputActive": True, "outputState": "OBS_WEBSOCKET_OUTPUT_PAUSED"})
                         continue
                     elif rt == "ResumeRecord":
                         ok = self.recording and self.paused
+                        if ok:
+                            self.paused = False
                         data = {}
                         await self._send(ws, 7, {"requestType": rt, "requestId": rid,
                                                  "requestStatus": {"result": ok, "code": "" if ok else 521},
                                                  "responseData": data})
                         if ok:
-                            self.paused = False
                             await self._event(ws, "RecordStateChanged",
                                               {"outputActive": True, "outputState": "OBS_WEBSOCKET_OUTPUT_RESUMED"})
                         continue
@@ -167,21 +197,32 @@ def wait_until(pred, timeout, tick=0.05):
 class TestObsProtocol(unittest.TestCase):
     def setUp(self):
         self.mock = None
+        self._clients = []
 
     def tearDown(self):
+        for c in self._clients:
+            try:
+                c.disconnect()
+            except Exception:
+                pass
         if self.mock:
             self.mock.stop()
+
+    def _client(self):
+        c = ObsClient()
+        self._clients.append(c)
+        return c
 
     def test_record_roundtrip(self):
         self.mock = MockObs()
         self.mock.start()
-        obs = ObsClient()
+        obs = self._client()
         states, msgs, stopped, files = [], [], [], []
         obs.stateChanged.connect(states.append)
         obs.message.connect(msgs.append)
         obs.recordStopped.connect(stopped.append)
         obs.currentFileChanged.connect(files.append)
-        obs.configure(True, "127.0.0.1", PORT, "")
+        obs.configure(True, "127.0.0.1", self.mock.port, "")
         self.assertTrue(wait_until(lambda: obs.state == "connected", 5), states)
         self.assertEqual(self.mock.identifies, 1)
         obs.start_record()
@@ -199,18 +240,18 @@ class TestObsProtocol(unittest.TestCase):
     def test_auth_ok_and_bad_password(self):
         self.mock = MockObs(password="pw")
         self.mock.start()
-        obs = ObsClient()
+        obs = self._client()
         states, msgs = [], []
         obs.stateChanged.connect(states.append)
         obs.message.connect(msgs.append)
-        obs.configure(True, "127.0.0.1", PORT, "pw")
+        obs.configure(True, "127.0.0.1", self.mock.port, "pw")
         self.assertTrue(wait_until(lambda: obs.state == "connected", 5), states)
         obs.disconnect()
         n = self.mock.identifies
-        bad = ObsClient()
+        bad = self._client()
         bad_msgs = []
         bad.message.connect(bad_msgs.append)
-        bad.configure(True, "127.0.0.1", PORT, "wrong")
+        bad.configure(True, "127.0.0.1", self.mock.port, "wrong")
         self.assertTrue(wait_until(lambda: bad.state == "off" and bad_msgs, 5), bad_msgs)
         self.assertIn("认证失败", bad_msgs[0])
         time.sleep(2.5)                       # 密码错时不该反复重试
@@ -221,12 +262,12 @@ class TestObsProtocol(unittest.TestCase):
     def test_pause_and_resume_record(self):
         self.mock = MockObs()
         self.mock.start()
-        obs = ObsClient()
+        obs = self._client()
         states, msgs, pauses = [], [], []
         obs.stateChanged.connect(states.append)
         obs.message.connect(msgs.append)
         obs.pausedChanged.connect(pauses.append)
-        obs.configure(True, "127.0.0.1", PORT, "")
+        obs.configure(True, "127.0.0.1", self.mock.port, "")
         self.assertTrue(wait_until(lambda: obs.state == "connected", 5), states)
         obs.start_record()
         self.assertTrue(wait_until(lambda: obs.state == "recording", 5), states)
