@@ -10,9 +10,9 @@ Python 3.14 + PySide6（Qt 6），数据存本地 JSON，不联网。
 
 ## 下载直接使用
 
-到 [Releases](https://github.com/kurizsu3-tech/daigan-toolbox/releases) 下载最新版本的 `DaiganToolbox-v1.0.0-win64.zip`，解压后运行 `DaiganToolbox\DaiganToolbox.exe` 即可，不需要安装 Python。
+到 [Releases](https://github.com/kurizsu3-tech/daigan-toolbox/releases) 下载最新版本的 `DaiganToolbox-v1.1.0-win64.zip`，解压后运行 `DaiganToolbox\DaiganToolbox.exe` 即可，不需要安装 Python。
 
-当前版本：**v1.0.0**（见 [CHANGELOG.md](CHANGELOG.md)）。
+当前版本：**v1.1.0**（见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 运行
 
