@@ -85,22 +85,30 @@ class TestCalendarSync(unittest.TestCase):
         ctrl.set_customer_enabled(c["id"], False)
         self.assertNotIn("小A", [it["name"] for it in ctrl.preview_plan(future)["items"]])
 
-    def test_today_prunes_disabled_deleted_or_rescheduled_customer(self):
+    def test_today_keeps_items_when_customer_disabled_or_deleted_but_future_updates(self):
         ctrl = Controller(temp_store())
         ctrl.boot()
         c = ctrl.save_customer(form("小A"))
         self.assertEqual([it["name"] for it in ctrl.plan()["items"]], ["小A"])
+        tomorrow = ctrl.today() + dt.timedelta(days=1)
+        # 停用：今天已排好的不受影响，明天预览不再自动排入；重新启用明天恢复
         ctrl.set_customer_enabled(c["id"], False)
-        self.assertEqual(ctrl.plan()["items"], [])                        # 停用：今天未开始的项也移走
-        ctrl.set_customer_enabled(c["id"], True)
         self.assertEqual([it["name"] for it in ctrl.plan()["items"]], ["小A"])
-        other_day = ctrl.today().isoweekday() % 7 + 1
+        self.assertNotIn("小A", [it["name"] for it in ctrl.preview_plan(tomorrow)["items"]])
+        ctrl.set_customer_enabled(c["id"], True)
+        self.assertIn("小A", [it["name"] for it in ctrl.preview_plan(tomorrow)["items"]])
+        # 改规则不再命中明天，但今天已排好的仍保留
+        other_day = tomorrow.isoweekday() % 7 + 1
         ctrl.save_customer(form("小A", new_schedule("weekly", weekdays=[other_day])), c["id"])
-        self.assertEqual(ctrl.plan()["items"], [])                        # 规则不再命中今天
+        self.assertEqual([it["name"] for it in ctrl.plan()["items"]], ["小A"])
+        self.assertNotIn("小A", [it["name"] for it in ctrl.preview_plan(tomorrow)["items"]])
+        # 删除客户：今天的计划项和任务表记录同样保留
         ctrl.save_customer(form("小A", new_schedule("daily")), c["id"])
-        self.assertEqual(len(ctrl.plan()["items"]), 1)
+        tid = ctrl.plan()["items"][0]["task_id"]
         ctrl.delete_customer(c["id"])
-        self.assertEqual(ctrl.plan()["items"], [])
+        self.assertEqual([it["name"] for it in ctrl.plan()["items"]], ["小A"])
+        self.assertIsNotNone(ctrl.store.task(tid))
+        self.assertNotIn("小A", [it["name"] for it in ctrl.preview_plan(tomorrow)["items"]])
 
     def test_master_edit_refreshes_pending_items_but_keeps_per_day_override(self):
         ctrl = Controller(temp_store())

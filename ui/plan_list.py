@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QListWidget, QListWidgetItem, 
 
 from app import capture, scheduler as S
 from . import assets, style as st
-from .shell import exec_menu
+from .shell import ask_yes, exec_menu
 
 ROW_H = 58
 BOX = 20                      # 右侧完成框的边长
@@ -98,9 +98,11 @@ class PlanDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         path = QPainterPath()
         path.addRoundedRect(QRectF(r), 11, 11)
-        border = st.ACCENT if current else (QColor("#9AD1B5") if selected else (QColor("#B8DDC9") if hovered else QColor("#E4EFE8")))
-        painter.setPen(QPen(border, 1.2))
-        painter.setBrush(st.ACCENT_BG if (selected or current) else (QColor("#F8FCFA") if hovered else QColor(255, 255, 255, 246)))
+        border = st.ACCENT if (current or selected) else (QColor("#B8DDC9") if hovered else QColor("#E4EFE8"))
+        painter.setPen(QPen(border, 1.2 if (current or selected) else 1.0))
+        zebra = QColor("#E3F2EA") if index.row() % 2 == 1 else QColor("#FFFFFF")
+        bg = QColor("#D4EFE0") if selected else (QColor("#E1F3E8") if current else (QColor("#E4F4EB") if hovered else zebra))
+        painter.setBrush(bg)
         painter.drawPath(path)
 
         painter.setBrush(st.DIM)
@@ -196,7 +198,7 @@ class PlanList(QListWidget):
         self.date_str = None
         self.delegate = PlanDelegate(ctrl, compact)
         self.setItemDelegate(self.delegate)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
@@ -269,6 +271,9 @@ class PlanList(QListWidget):
         if self.read_only:
             super().keyPressEvent(e)
             return
+        if e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and len(self.selected_item_ids()) > 1:
+            self.remove_selected(self)
+            return
         d = self.data_at(self.currentRow())
         if d and e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             if self.ctrl.remove_item(self.day(), d["id"]):
@@ -331,12 +336,53 @@ class PlanList(QListWidget):
         e.accept()
         self._press_row = -1
 
+    def selected_item_ids(self):
+        rows = sorted({i.row() for i in self.selectedIndexes() if i.isValid()})
+        out = []
+        for r in rows:
+            d = self.data_at(r)
+            if d and d["id"] not in out:
+                out.append(d["id"])
+        return out
+
+    def remove_selected(self, parent=None):
+        ids = self.selected_item_ids()
+        day = self.day()
+        if not ids or not day:
+            return 0
+        sel_items = [self._item_by_id(iid) for iid in ids]
+        temp_ids = [d["id"] for d in sel_items if d and d.get("type") == "temp"]
+        daily_n = len(ids) - len(temp_ids)
+        if not temp_ids:
+            self.ctrl.toast.emit("warn", "日常任务不能直接在当日计划里删除，请到「总表」停用或删除对应客户")
+            return 0
+        if len(ids) > 1:
+            extra = f"\n（另有 {daily_n} 项日常任务不可在此删除，将自动跳过）" if daily_n else ""
+            ok = ask_yes(parent or self, "批量删除临时任务",
+                         f"确定把选中的 {len(temp_ids)} 项临时任务从今天计划中删除吗？\n"
+                         f"会同步从「任务表」移除对应任务记录（截图与录像文件保留在磁盘）。{extra}")
+            if not ok:
+                return 0
+        n = self.ctrl.remove_items(day, temp_ids)
+        self.clearSelection()
+        self.setCurrentRow(-1)
+        return n
+
+    def _item_by_id(self, iid):
+        for r in range(self.count()):
+            d = self.data_at(r)
+            if d and d["id"] == iid:
+                return d
+        return None
+
     def _menu(self, pos):
         if self.read_only:
             return
         idx = self.indexAt(pos)
         if not idx.isValid():
             return
+        if not self.selectionModel().isSelected(idx):
+            self.setCurrentIndex(idx)
         d = self.data_at(idx.row())
         menu = self.build_menu(d)
         if menu.actions():
@@ -360,6 +406,20 @@ class PlanList(QListWidget):
             menu.addAction("改预计用时…", lambda: self.estRequested.emit(d["id"]))
         menu.addAction("再来一单（复制一份到列表末尾）", lambda: self.ctrl.clone_item(day, d["id"]))
         menu.addAction("复制到明天", lambda: self.ctrl.clone_item(day, d["id"], day + dt.timedelta(days=1)))
-        if d["status"] in ("todo", "skip", "aborted"):
-            menu.addAction("从今天计划中删除", lambda: self.ctrl.remove_item(day, d["id"]))
+        menu.addSeparator()
+        sort_menu = menu.addMenu("排序任务列表")
+        for mode, label in self.ctrl.PLAN_SORT_MODES:
+            sort_menu.addAction(label, lambda _c=False, m=mode: self.ctrl.sort_plan(day, m))
+        menu.addSeparator()
+        ids = self.selected_item_ids()
+        sel_datas = [self._item_by_id(iid) for iid in ids]
+        temp_sel_n = sum(1 for it in sel_datas if it and it.get("type") == "temp")
+        if len(ids) > 1 and temp_sel_n > 0 and d.get("type") == "temp":
+            menu.addAction(f"删除选中的 {temp_sel_n} 项临时任务（从今天计划中删除）",
+                           lambda: self.remove_selected(self))
+        if d.get("type") == "temp":
+            menu.addAction("从今天的计划中删除", lambda: self.ctrl.remove_item(day, d["id"]))
+        else:
+            tip = menu.addAction("日常任务请到「总表」停用或删除（不可在此直接删）")
+            tip.setEnabled(False)
         return menu

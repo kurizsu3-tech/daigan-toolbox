@@ -649,5 +649,422 @@ class TestV121Features(unittest.TestCase):
         self.assertEqual(len(opened), 1)
 
 
+class TestV121Polish(BaseCase):
+    def test_remove_inprogress_item_syncs_task_table(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        it = ctrl.add_temp(today, "进行中甲", "原神", "日常", 30)
+        task = ctrl.start_task(today, it["id"])
+        ctrl.next_step()
+        ctrl.next_step()
+        self.assertTrue(ctrl.is_running())
+        folder = ctrl._ensure_task_folder(task)
+        p = capture.save_shot(folder, "首图", "", make_img(20, 20))
+        task["shots"].append({"kind": "首图", "label": "", "time": dt.datetime.now().isoformat(), "path": p})
+        self.store.save()
+
+        self.assertTrue(ctrl.remove_item(today, it["id"]))
+        self.assertNotIn(it["id"], [x["id"] for x in ctrl.plan()["items"]])
+        self.assertIsNone(ctrl.current_task())
+        self.assertIsNone(ctrl.store.task(task["id"]))         # 同步从任务表移除
+        self.assertIsNone(self.store.task(task["id"]))
+        self.assertTrue(os.path.exists(p))                     # 截图文件仍保留在磁盘
+
+    def test_delete_sync_both_directions(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        # 方向 1：当日计划批量删除 -> 任务表同步删除（进行中和已完成都有任务记录）
+        it_todo = ctrl.add_temp(today, "未开始", "原神", "日常", 10)
+        it_run = ctrl.add_temp(today, "进行中", "原神", "日常", 10)
+        it_done = ctrl.add_temp(today, "已完成", "原神", "日常", 10)
+        t_run = ctrl.start_task(today, it_run["id"])
+        ctrl.close_current()
+        t_done = ctrl.start_task(today, it_done["id"])
+        ctrl.close_current()
+        ctrl.toggle_done(today, it_done["id"])
+
+        self.assertEqual(ctrl.remove_items(today, [it_todo["id"], it_run["id"], it_done["id"]]), 3)
+        for tid in (t_run["id"], t_done["id"]):
+            self.assertIsNone(ctrl.store.task(tid))
+        self.assertIsNone(ctrl.current_task())
+        self.assertEqual(ctrl.plan(today)["items"], [])
+        self.assertEqual(ctrl.data["tasks"], [])
+
+        # 方向 2：任务表删除（单条 + 批量） -> 当日计划同步移除且日常不自动加回
+        cust = ctrl.save_customer({"name": "日常老板", "game": "鸣潮", "content": "日常", "est_minutes": 20,
+                                   "schedule": new_schedule("daily")})
+        ctrl.plan(today)
+        daily_it = next(i for i in ctrl.plan(today)["items"] if i.get("source_id") == cust["id"])
+        t_daily = ctrl.start_task(today, daily_it["id"])
+        it_extra = ctrl.add_temp(today, "临时X", "原神", "探索", 10)
+        t_extra = ctrl.start_task(today, it_extra["id"])
+        ctrl.close_current()
+
+        self.assertTrue(ctrl.delete_task(t_daily["id"]))
+        self.assertIsNone(ctrl.store.task(t_daily["id"]))
+        self.assertNotIn(daily_it["id"], [i["id"] for i in ctrl.plan(today)["items"]])
+        self.assertIn(cust["id"], ctrl.store.plan(today.isoformat())["removed_sources"])
+        self.assertTrue(all(i.get("source_id") != cust["id"] for i in ctrl.plan(today)["items"]))
+
+        self.assertEqual(ctrl.delete_tasks([t_extra["id"]]), 1)
+        self.assertIsNone(ctrl.store.task(t_extra["id"]))
+        self.assertNotIn(it_extra["id"], [i["id"] for i in ctrl.plan(today)["items"]])
+
+    def test_deleted_recording_task_video_archived_to_original_folder(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        it = ctrl.add_temp(today, "录制单", "原神", "日常", 20)
+        task = ctrl.start_task(today, it["id"])
+        folder = ctrl._ensure_task_folder(task)
+        self.store.save()
+        # 模拟 OBS 正在录制、删除任务时请求停止（stop_record 打桩不真发请求，稍后手动回调停止）
+        src_dir = tempfile.mkdtemp()
+        vid = os.path.join(src_dir, "obs_out.mp4")
+        with open(vid, "wb") as f:
+            f.write(b"fake-video")
+        ctrl._recording_task_id = task["id"]
+        task["record_started_by_tool"] = True
+        self.store.set_settings({"obs_auto_stop": True})
+        fake_obs = type("FakeObs", (), {"state": "recording", "stop_record": lambda self: None})()
+        ctrl.obs = fake_obs
+        ctrl.delete_task(task["id"])
+        self.assertIn(task["id"], ctrl._pending_deleted_tasks)
+        ctrl._on_record_stopped(vid)
+        archived = os.listdir(folder)
+        self.assertTrue(any(n.startswith("录屏_") and n.endswith(".mp4") for n in archived))
+        self.assertNotIn(task["id"], ctrl._pending_deleted_tasks)
+
+    def test_daily_skipped_in_plan_remove_but_temp_removed(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        c = ctrl.save_customer({"name": "包月", "game": "鸣潮", "content": "日常", "est_minutes": 20,
+                                "schedule": new_schedule("daily")})
+        plan = ctrl.plan()
+        daily = next(x for x in plan["items"] if x.get("source_id") == c["id"])
+        t1 = ctrl.start_task(today, daily["id"])
+        a = ctrl.add_temp(today, "临时A", "原神", "A", 10)
+        b = ctrl.add_temp(today, "临时B", "原神", "B", 15)
+        # 混合选中：临时项删掉，日常项跳过保留
+        n = ctrl.remove_items(today, [daily["id"], a["id"]])
+        self.assertEqual(n, 1)
+        ids = [x["id"] for x in ctrl.plan(today)["items"]]
+        self.assertIn(daily["id"], ids)
+        self.assertNotIn(a["id"], ids)
+        self.assertIn(b["id"], ids)
+        self.assertNotIn(c["id"], plan["removed_sources"])
+        self.assertIsNone(self.store.task(a["task_id"]))       # 临时项任务记录同步删
+        self.assertIsNotNone(self.store.task(t1["id"]))        # 日常项任务记录未被动
+        # 菜单里日常项没有可用的删除动作（只有禁用的提示项）
+        from ui.plan_list import PlanList
+        lst = PlanList(ctrl)
+        lst.reload(ctrl.plan(today))
+        m = lst.build_menu(next(x for x in ctrl.plan(today)["items"] if x["id"] == daily["id"]))
+        del_actions = [act for act in m.actions() if "删除" in act.text()]
+        self.assertTrue(del_actions and all(not act.isEnabled() for act in del_actions))
+        self.assertTrue(any("总表" in act.text() for act in del_actions))
+        lst.close()
+
+    def test_delete_customer_keeps_past_and_started_task_records(self):
+        import datetime as dt2
+        ctrl, today = self.ctrl, self.ctrl.today()
+        c = ctrl.save_customer({"name": "老客户", "game": "原神", "content": "日常", "est_minutes": 20,
+                                "schedule": new_schedule("daily")})
+        c2 = ctrl.save_customer({"name": "未开始客户", "game": "星铁", "content": "日常", "est_minutes": 20,
+                                 "schedule": new_schedule("daily")})
+        ctrl.plan(today)
+        daily_today = next(i for i in ctrl.plan(today)["items"] if i.get("source_id") == c["id"])
+        t_today = ctrl.start_task(today, daily_today["id"])
+        t_today["segments"] = [[dt2.datetime.now().isoformat(), dt2.datetime.now().isoformat()]]
+        ctrl.close_current()
+        # 昨天的一条已完成历史任务记录
+        from app.models import new_task
+        past_item = {"id": "past_item_1", "type": "daily", "source_id": c["id"], "name": "老客户",
+                     "game": "原神", "content": "日常", "est_minutes": 20}
+        past_task = new_task((today - dt2.timedelta(days=1)).isoformat(), past_item)
+        past_task["status"] = "done"
+        past_task["segments"] = [["2026-12-30T10:00:00", "2026-12-30T10:30:00"]]
+        self.store.data["tasks"].append(past_task)
+        self.store.save()
+
+        c2_daily = next(i for i in ctrl.plan(today)["items"] if i.get("source_id") == c2["id"])
+        c2_empty_tid = c2_daily["task_id"]
+        ctrl.delete_customer(c["id"])
+        self.assertIsNone(self.store.customer(c["id"]))
+        # 过往记录与今天已计时的记录全部保留，不随客户删除而删
+        self.assertIsNotNone(self.store.task(past_task["id"]))
+        self.assertIsNotNone(self.store.task(t_today["id"]))
+        self.assertIn(daily_today["id"], [i["id"] for i in ctrl.plan(today)["items"]])
+        # 删除未开始客户 c2：今天已排好的未开始项与关联任务记录同样不受影响
+        ctrl.delete_customer(c2["id"])
+        self.assertTrue(any(i.get("source_id") == c2["id"] for i in ctrl.plan(today)["items"]))
+        self.assertIsNotNone(self.store.task(c2_empty_tid))
+
+    def test_daily_tasks_created_in_table_only_on_due_today(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        tomorrow = today + dt.timedelta(days=1)
+        c = ctrl.save_customer({"name": "明日客户", "game": "原神", "content": "日常", "est_minutes": 20,
+                                "schedule": new_schedule("daily")})
+        # 未来日期的计划里有日常项，但不提前在任务表建记录
+        plan_t = ctrl.plan(tomorrow)
+        future_daily = next(i for i in plan_t["items"] if i.get("source_id") == c["id"])
+        self.assertIsNone(future_daily.get("task_id"))
+        self.assertFalse(any(t.get("source_id") == c["id"] and t["date"] == tomorrow.isoformat()
+                             for t in ctrl.data["tasks"]))
+        # 过去日期的计划查看时也不补建日常任务记录
+        y = today - dt.timedelta(days=1)
+        plan_y = ctrl.plan(y)
+        y_daily = next(i for i in plan_y["items"] if i.get("source_id") == c["id"])
+        self.assertIsNone(y_daily.get("task_id"))
+        # 今天的计划项当天自动进任务表
+        today_daily = next(i for i in ctrl.plan(today)["items"] if i.get("source_id") == c["id"])
+        self.assertIsNotNone(self.store.task(today_daily["task_id"]))
+
+    def test_planlist_menu_has_delete_on_inprogress_and_sort(self):
+        from ui.plan_list import PlanList
+        ctrl, today = self.ctrl, self.ctrl.today()
+        it = ctrl.add_temp(today, "进行中乙", "星铁", "周本", 30)
+        ctrl.start_task(today, it["id"])
+        ctrl.next_step()
+        ctrl.next_step()
+        it = next(x for x in ctrl.plan()["items"] if x["id"] == it["id"])
+        self.assertEqual(it["status"], "inprogress")
+
+        lst = PlanList(ctrl)
+        lst.reload(ctrl.plan())
+        menu = lst.build_menu(it)
+        texts = [a.text() for a in menu.actions()]
+        self.assertIn("从今天的计划中删除", texts)       # 开始后右键依然有删除功能
+        self.assertIn("排序任务列表", texts)
+        # 多选状态菜单里出现批量删除项
+        lst.item(0).setSelected(True)
+        # 再造一项多选
+        it2 = ctrl.add_temp(today, "丙", "原神", "日常", 10)
+        lst.reload(ctrl.plan())
+        row_of_2 = next(i for i in range(lst.count()) if lst.data_at(i)["id"] == it2["id"])
+        row_of_1 = next(i for i in range(lst.count()) if lst.data_at(i)["id"] == it["id"])
+        lst.item(row_of_2).setSelected(True)
+        lst.item(row_of_1).setSelected(True)
+        self.assertEqual(len(lst.selected_item_ids()), 2)
+        m2 = lst.build_menu(lst.data_at(row_of_1))
+        self.assertTrue(any("删除选中的 2 项" in a.text() for a in m2.actions()))
+        lst.close()
+
+    def test_sort_plan_modes(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        a = ctrl.add_temp(today, "小B", "原神", "a", 40)
+        b = ctrl.add_temp(today, "小A", "原神", "b", 10)
+        c = ctrl.add_temp(today, "小C", "原神", "c", 25)
+        ctrl.set_status(today, b["id"], "done")
+        self.assertTrue(ctrl.sort_plan(today, "est_asc"))
+        self.assertEqual([i["name"] for i in ctrl.plan()["items"][:2]], ["小A", "小C"])   # 纯预计用时排序：10分在前、25分次之
+        ctrl.sort_plan(today, "name")
+        self.assertEqual([i["name"] for i in ctrl.plan()["items"]], ["小A", "小B", "小C"])
+        ctrl.sort_plan(today, "status")
+        self.assertEqual(ctrl.plan()["items"][0]["name"], "小B")
+        # status 模式：todo 在 done 前
+        statuses = [i["status"] for i in ctrl.plan()["items"]]
+        self.assertLess(max(i for i, s in enumerate(statuses) if s == "todo"),
+                        min(i for i, s in enumerate(statuses) if s == "done"))
+
+    def test_tasks_view_game_capsule_zebra_sort_and_batch(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        tasks = []
+        for i, (g, amt) in enumerate((("原神", 30), ("鸣潮", 10), ("星铁", 20))):
+            it = ctrl.add_temp(today, f"老板{i}", g, f"内容{i}", 20)
+            t = ctrl.start_task(today, it["id"])
+            t["amount"] = amt
+            ctrl.close_current()
+            tasks.append(t)
+        self.store.save()
+
+        from PySide6.QtWidgets import QLabel
+        from ui.views import TasksView, game_tag_colors
+        self.assertEqual(game_tag_colors("原神"), game_tag_colors("原神"))
+        view = TasksView(ctrl)
+        view.refresh()
+        try:
+            # 游戏列胶囊 cellWidget 存在
+            w0 = view.table.cellWidget(0, view.C_GC)
+            self.assertIsNotNone(w0)
+            labels = w0.findChildren(QLabel)
+            self.assertTrue(any("border-radius" in l.styleSheet() for l in labels))
+            # 斑马纹相邻行背景不同
+            c0 = view.table.item(0, view.C_NAME).background().color().name()
+            c1 = view.table.item(1, view.C_NAME).background().color().name()
+            self.assertNotEqual(c0, c1)
+            # 金额列表头排序：第一次升序、第二次降序
+            view._on_header_sort(view.C_AMOUNT)
+            self.assertEqual([t["amount"] for t in view._rows[:3]], [10, 20, 30])
+            view._on_header_sort(view.C_AMOUNT)
+            self.assertEqual([t["amount"] for t in view._rows[:3]], [30, 20, 10])
+            # 批量选中删除任务记录
+            view.table.selectRow(0)
+            view.table.item(1, view.C_NAME).setSelected(True)
+            ids = view._selected_task_ids()
+            self.assertEqual(len(ids), 2)
+            with mock.patch("ui.views.ask_yes", return_value=True):
+                view.delete_selected_batch(ids, False)
+            for tid in ids:
+                self.assertIsNone(self.store.task(tid))
+        finally:
+            view.close()
+
+    def test_welcome_sections_under_20_chars_and_no_highlight(self):
+        from ui.welcome import SECTIONS
+        self.assertLessEqual(len(SECTIONS), 6)
+        for _ic, title, body, _tag in SECTIONS:
+            self.assertLessEqual(len(body), 20, f"介绍超20字：{body}")
+        joined = " ".join(x for row in SECTIONS for x in row if isinstance(x, str))
+        self.assertNotIn("重点", joined)
+
+
+class TestAutoSyncPlanTasks(BaseCase):
+    def test_new_temp_shows_in_tasks_immediately_as_pending_and_reuses_task(self):
+        from ui.views import TasksView
+        ctrl, today = self.ctrl, self.ctrl.today()
+        it = ctrl.add_temp(today, "刚加的临时", "原神", "采集", 20)
+        self.assertIsNotNone(it["task_id"])
+        task = self.store.task(it["task_id"])
+        self.assertEqual(task["status"], "todo")
+        self.assertEqual(task["segments"], [])
+
+        view = TasksView(ctrl)
+        view.refresh()
+        try:
+            row = next(i for i, t in enumerate(view._rows) if t["id"] == task["id"])
+            self.assertEqual(view.table.item(row, view.C_STATUS).text(), "待开始")
+        finally:
+            view.close()
+
+        n_before = len(ctrl.data["tasks"])
+        started = ctrl.start_task(today, it["id"])
+        self.assertEqual(started["id"], task["id"])       # 复用预建记录，不产生重复行
+        self.assertEqual(len(ctrl.data["tasks"]), n_before)
+        self.assertEqual(it["status"], "inprogress")
+        self.assertEqual(task["status"], "inprogress")
+
+    def test_customer_add_edit_disable_syncs_plan_and_tasks(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        c = ctrl.save_customer({"name": "新老板", "game": "鸣潮", "content": "日常清体", "est_minutes": 25,
+                                "schedule": new_schedule("daily"), "price": "20"})
+        item = next(i for i in ctrl.plan(today)["items"] if i.get("source_id") == c["id"])
+        self.assertIsNotNone(item["task_id"])
+        task = self.store.task(item["task_id"])
+        self.assertEqual(task["status"], "todo")
+        self.assertEqual(task["content"], "日常清体")
+        self.assertEqual(task["amount"], 20)          # 纯数字价格自动带出金额
+
+        # 总表改内容 -> 同步到当日计划项和任务表关联记录
+        form = {"name": "新老板", "game": "鸣潮", "content": "日常+周本", "est_minutes": 40,
+                "schedule": new_schedule("daily"), "price": "30"}
+        ctrl.save_customer(form, cid=c["id"])
+        self.assertEqual(item["content"], "日常+周本")
+        self.assertEqual(task["content"], "日常+周本")
+        self.assertEqual(task["est_minutes"], 40)
+
+        # 停用客户 -> 今天已排好的项和任务记录不受影响，只影响未来日期预览
+        ctrl.set_customer_enabled(c["id"], False)
+        self.assertTrue(any(i.get("source_id") == c["id"] for i in ctrl.plan(today)["items"]))
+        self.assertIsNotNone(self.store.task(task["id"]))
+        tomorrow = today + dt.timedelta(days=1)
+        self.assertNotIn("新老板", [i["name"] for i in ctrl.preview_plan(tomorrow)["items"]])
+
+        # 重新启用 -> 未来预览恢复自动排入
+        ctrl.set_customer_enabled(c["id"], True)
+        self.assertIn("新老板", [i["name"] for i in ctrl.preview_plan(tomorrow)["items"]])
+
+    def test_skip_status_and_task_status_edits_sync(self):
+        ctrl, today = self.ctrl, self.ctrl.today()
+        it = ctrl.add_temp(today, "状态测试", "原神", "日常", 15)
+        ctrl.toggle_skip(today, it["id"])
+        self.assertEqual(it["status"], "skip")
+        self.assertEqual(ctrl.store.task(it["task_id"])["status"], "skip")
+        ctrl.toggle_skip(today, it["id"])
+        self.assertEqual(ctrl.store.task(it["task_id"])["status"], "todo")
+        # 任务表改状态 -> 计划项同步
+        ctrl.update_task(it["task_id"], status="skip")
+        self.assertEqual(it["status"], "skip")
+        ctrl.update_task(it["task_id"], status="todo")
+        self.assertEqual(it["status"], "todo")
+
+    def test_future_preview_and_rollover_with_precreated_task_records(self):
+        from app import scheduler as S
+        ctrl, today = self.ctrl, self.ctrl.today()
+        y = today - dt.timedelta(days=1)
+        c = ctrl.save_customer({"name": "周常老板", "game": "原神", "content": "初版内容",
+                                "schedule": new_schedule("daily")})
+        # 昨天已生成日常项并预建了 task_id，同时加一个昨天没做完的临时任务
+        plan_y = ctrl.plan(y)
+        temp_y = ctrl.add_temp(y, "顺延临时", "原神", "活动", 30)
+        old_temp_task_id = temp_y["task_id"]
+        # 改总表内容后，未来预览应把预建了 task_id 但未计时的日常项当作未开始刷新
+        form = {"name": "周常老板", "game": "原神", "content": "新版内容",
+                "schedule": new_schedule("daily"), "est_minutes": None}
+        ctrl.save_customer(form, cid=c["id"])
+        prev = ctrl.preview_plan(today + dt.timedelta(days=1))
+        daily_prev = next(i for i in prev["items"] if i.get("source_id") == c["id"])
+        self.assertEqual(daily_prev["content"], "新版内容")
+
+        # 顺延到今天后：今天的顺延项有任务记录，昨天的占位原项不重复保留空任务记录
+        S.rollover(ctrl.data, today)
+        ctrl._ensure_plan(today)
+        ctrl._ensure_plan(y)
+        carried = next(i for i in ctrl.plan(today)["items"] if i["name"] == "顺延临时" and i.get("carried_from"))
+        self.assertIsNotNone(self.store.task(carried["task_id"]))
+        old_y_item = next(i for i in plan_y["items"] if i["name"] == "顺延临时")
+        self.assertIsNone(old_y_item.get("task_id"))
+        named = [t for t in ctrl.data["tasks"] if t["name"] == "顺延临时"]
+        self.assertEqual(len(named), 1)
+
+
+class TestStartupSyncCheck(unittest.TestCase):
+    def test_upgrade_legacy_removed_sources_cleared_on_boot(self):
+        import datetime as dt2
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(path)
+        store = Store(path)
+        today = dt2.date.today()
+        tomorrow = today + dt2.timedelta(days=1)
+        # 构造老版本遗留数据：enabled 日常客户在 removed_sources 里，且计划里没有它；另有停用与隔天规则客户
+        s_due = store.data["settings"]
+        c_due = new_customer_for_test("老客户A", "原神", "daily", enabled=True)
+        c_off = new_customer_for_test("已停用B", "原神", "daily", enabled=False)
+        other_wd = tomorrow.isoweekday()
+        c_wk = new_customer_for_test("明天才做C", "星铁", "daily", enabled=True)
+        c_wk["schedule"]["type"] = "weekly"
+        c_wk["schedule"]["weekdays"] = [other_wd]
+        store.data["customers"] = [c_due, c_off, c_wk]
+        store.data["plans"] = {
+            today.isoformat(): {"date": today.isoformat(), "items": [], "removed_sources": [c_due["id"]], "initialized": True}
+        }
+        store.save()
+
+        ctrl = Controller(store)
+        notes = ctrl.boot()
+        items = ctrl.plan(today)["items"]
+        names = [i["name"] for i in items]
+        self.assertIn("老客户A", names)          # 被 removed_sources 挡住的旧客户已补进来
+        self.assertNotIn("已停用B", names)
+        self.assertNotIn("明天才做C", names)
+        self.assertNotIn(c_due["id"], ctrl.store.plan(today.isoformat())["removed_sources"])
+        due_item = next(i for i in items if i.get("source_id") == c_due["id"])
+        task = store.task(due_item["task_id"])
+        self.assertIsNotNone(task)               # 同步创建任务表记录
+        self.assertEqual(task["status"], "todo")
+        self.assertTrue(any("启动同步检查" in n for n in notes))
+
+        # 模拟第二次启动：幂等，不重复加计划项也不重复加任务记录
+        store2 = Store(path)
+        ctrl2 = Controller(store2)
+        notes2 = ctrl2.boot()
+        self.assertEqual(len(ctrl2.plan(today)["items"]), len(items))
+        self.assertEqual(len(store2.data["tasks"]), len(ctrl.data["tasks"]))
+        self.assertFalse(any("启动同步检查" in n for n in notes2))
+
+
+def new_customer_for_test(name, game, sched_type, enabled=True):
+    from app.models import new_customer
+    c = new_customer(name, game, "日常", new_schedule(sched_type), 20)
+    c["enabled"] = enabled
+    return c
+
+
 if __name__ == "__main__":
     unittest.main()

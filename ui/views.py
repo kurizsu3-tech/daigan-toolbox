@@ -2,12 +2,13 @@
 import csv
 import datetime as dt
 import os
+import zlib
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, QGridLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QTableWidget,
-                               QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy,
+                               QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from app import capture, scheduler as S, timefmt
 from app.constants import KIND_FIRST, KIND_LAST
@@ -19,7 +20,26 @@ from .plan_list import PlanList
 from .shell import exec_menu, pick_save_path, ask_yes
 
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
-STATUS_TEXT = {"done": "完成", "inprogress": "进行中", "aborted": "中断"}
+STATUS_TEXT = {"todo": "待开始", "skip": "跳过", "inprogress": "进行中", "done": "完成", "aborted": "中断"}
+
+# 游戏名胶囊配色：(柔和底色, 深字色)，按游戏名哈希固定分配，同一游戏颜色稳定一致
+GAME_TAG_COLORS = [
+    ("#E3F4EB", "#257456"),  # 薄荷绿
+    ("#E2EEFB", "#2C6BA8"),  # 天空蓝
+    ("#EDE8FB", "#6B56B8"),  # 薰衣草紫
+    ("#FFEFE0", "#C26A21"),  # 暖杏橙
+    ("#FBE6EF", "#BD4A79"),  # 樱花粉
+    ("#FFF5D1", "#93760F"),  # 奶油黄
+    ("#DFF4F3", "#1F7A77"),  # 青瓷
+    ("#F2E8E0", "#8A5D3B"),  # 可可
+    ("#E7ECF9", "#465EA6"),  # 靛蓝
+    ("#ECF3DA", "#647A27"),  # 橄榄绿
+]
+
+
+def game_tag_colors(game):
+    idx = zlib.crc32((game or "未知").encode("utf-8")) % len(GAME_TAG_COLORS)
+    return GAME_TAG_COLORS[idx]
 
 
 def _muted(text=""):
@@ -121,13 +141,20 @@ class PlanView(Page):
         self.skip_a = self.more_menu.addAction("跳过 / 取消跳过", self.skip)
         self.more_menu.addAction("改预计用时…", lambda: self.edit_est())
         self.reuse_a = self.more_menu.addAction("复用其它日期的未完成计划…", self.reuse_plan)
+        self.sort_menu = self.more_menu.addMenu("排序任务列表")
+        for mode, label in self.ctrl.PLAN_SORT_MODES:
+            self.sort_menu.addAction(label, lambda _c=False, m=mode: self.ctrl.sort_plan(self.view_date, m))
         self.more_menu.addSeparator()
         self.del_a = self.more_menu.addAction("从计划中删除", self.remove)
         self.more_btn.setMenu(self.more_menu)
+        self.batch_del_btn = _btn("批量删除", flat=True, icon="cross_mark")
+        self.batch_del_btn.setToolTip("按住 Ctrl 或 Shift 多选临时任务后同步删除（日常任务请到总表管理）")
+        self.batch_del_btn.clicked.connect(self.remove_selected_batch)
+        self.list.itemSelectionChanged.connect(self._sync_batch_btn)
         self.start_a.clicked.connect(lambda: self.start())
         self.edit_a.clicked.connect(lambda: self.edit_item())
-        self.hint = _muted("双击开始 · 右键更多")
-        for b in (self.start_a, self.edit_a, self.more_btn):
+        self.hint = _muted("双击开始 · Ctrl/Shift 多选 · 右键更多")
+        for b in (self.start_a, self.edit_a, self.batch_del_btn, self.more_btn):
             actions.addWidget(b)
         actions.addSpacing(4)
         actions.addWidget(self.hint)
@@ -166,11 +193,13 @@ class PlanView(Page):
         else:
             suffix = "（历史，只读）"
         self.date_lab.setText(f"{self.view_date:%Y-%m-%d} 周{_weekday(self.view_date)}" + suffix)
-        self.hint.setText("双击开始 · 拖动排序 · 右键更多" if is_today else
+        self.hint.setText("双击开始 · 拖动或右键排序 · Ctrl/Shift 多选" if is_today else
                           ("未来预览 · 到当天自动生效" if self.view_date > self.ctrl.today()
                            else "历史计划 · 只读"))
-        for w in (self.add_btn, self.start_a, self.edit_a, self.skip_a, self.done_a, self.del_a, self.reuse_a):
+        for w in (self.add_btn, self.start_a, self.edit_a, self.skip_a, self.done_a, self.del_a, self.reuse_a,
+                  self.batch_del_btn, self.sort_menu):
             w.setEnabled(is_today)
+        self._sync_batch_btn()
         self.list.set_read_only(not is_today)
         self.list.reload(plan)
         items = plan["items"]
@@ -230,6 +259,22 @@ class PlanView(Page):
         item_id = self._selected()
         if item_id and self.ctrl.remove_item(self.view_date, item_id):
             self.list.setCurrentRow(-1)
+
+    def _sync_batch_btn(self):
+        n = len(self.list.selected_item_ids()) if hasattr(self, "list") else 0
+        self.batch_del_btn.setText(f"批量删除（{n}）" if n else "批量删除")
+        if hasattr(self, "del_a"):
+            cur = self.list.data_at(self.list.currentRow())
+            self.del_a.setEnabled(self.view_date == self.ctrl.today()
+                                  and not (cur and cur.get("type") == "daily"))
+
+    def remove_selected_batch(self):
+        if self.view_date != self.ctrl.today():
+            return
+        if not self.list.selected_item_ids():
+            self.ctrl.toast.emit("info", "先在列表里按住 Ctrl 或 Shift 多选任务，再点「批量删除」")
+            return
+        self.list.remove_selected(self)
 
     def add_temp(self):
         if self.view_date != self.ctrl.today():
@@ -592,6 +637,8 @@ class TasksView(Page):
         super().__init__(ctrl)
         self._rows = []
         self._loading = False
+        self._sort_col = None
+        self._sort_asc = True
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
@@ -632,11 +679,15 @@ class TasksView(Page):
         self.table.customContextMenuRequested.connect(self._menu)
         self.table.cellDoubleClicked.connect(self._double)
         self.table.itemChanged.connect(self._item_changed)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         hdr = self.table.horizontalHeader()
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(False)
+        hdr.sectionClicked.connect(self._on_header_sort)
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for col, w in ((self.C_DONE, 32), (self.C_DATE, 86), (self.C_NAME, 76), (self.C_GC, 128),
-                       (self.C_TYPE, 46), (self.C_SPAN, 104), (self.C_MINS, 76), (self.C_AMOUNT, 52),
+        for col, w in ((self.C_DONE, 32), (self.C_DATE, 84), (self.C_NAME, 70), (self.C_GC, 176),
+                       (self.C_TYPE, 46), (self.C_SPAN, 96), (self.C_MINS, 74), (self.C_AMOUNT, 50),
                        (self.C_STATUS, 50), (self.C_FIRST, 54), (self.C_LAST, 54), (self.C_REC, 44)):
             hdr.resizeSection(col, w)
         hdr.setSectionResizeMode(self.C_NOTE, QHeaderView.ResizeMode.Stretch)    # 备注自适应剩余宽度
@@ -656,6 +707,10 @@ class TasksView(Page):
         self.game.clear()
         self.game.addItem("全部游戏")
         self.game.addItems(games)
+        for i, gname in enumerate(games, start=1):
+            bg, fg = game_tag_colors(gname)
+            self.game.setItemData(i, QColor(bg), Qt.ItemDataRole.BackgroundRole)
+            self.game.setItemData(i, QColor(fg), Qt.ItemDataRole.ForegroundRole)
         self.game.setCurrentText(curg if curg in games or curg == "全部游戏" else "全部游戏")
         self.game.blockSignals(False)
         self.reload()
@@ -678,8 +733,50 @@ class TasksView(Page):
         out.sort(key=lambda t: ((t["segments"] or [[t["created_at"], None]])[0][0]), reverse=True)
         return out
 
+    def _on_header_sort(self, col):
+        if self._sort_col == col:
+            self._sort_asc = not self._sort_asc
+        else:
+            self._sort_col = col
+            self._sort_asc = True
+        hdr = self.table.horizontalHeader()
+        hdr.setSortIndicatorShown(True)
+        hdr.setSortIndicator(col, Qt.SortOrder.AscendingOrder if self._sort_asc else Qt.SortOrder.DescendingOrder)
+        self.reload()
+
+    def _sort_key(self, col, t):
+        C = self
+        if col == C.C_DONE:
+            return 1 if t["status"] == "done" else 0
+        if col == C.C_DATE:
+            return t.get("date") or ""
+        if col == C.C_NAME:
+            return t.get("name") or ""
+        if col == C.C_GC:
+            return (t.get("game") or "", t.get("content") or "")
+        if col == C.C_TYPE:
+            return t.get("type") or ""
+        if col == C.C_SPAN:
+            return (t.get("segments") or [[t.get("created_at", "")]])[0][0]
+        if col == C.C_MINS:
+            return timefmt.seg_seconds(t["segments"])
+        if col == C.C_AMOUNT:
+            return (t.get("amount") is not None, t.get("amount") or 0)
+        if col == C.C_STATUS:
+            return t.get("status") or ""
+        if col == C.C_FIRST:
+            return sum(1 for s in t["shots"] if s["kind"] == KIND_FIRST)
+        if col == C.C_LAST:
+            return sum(1 for s in t["shots"] if s["kind"] == KIND_LAST)
+        if col == C.C_REC:
+            return 1 if t.get("record_path") else 0
+        return t.get("note") or ""
+
     def reload(self):
         rows = self._filtered()
+        if self._sort_col is not None:
+            rows = list(rows)
+            rows.sort(key=lambda t: self._sort_key(self._sort_col, t), reverse=not self._sort_asc)
         self._rows = rows
         self._loading = True
         self.table.setRowCount(0)
@@ -692,7 +789,8 @@ class TasksView(Page):
             aborted = t["status"] == "aborted"
             self._text(r, self.C_DATE, f"{t['date'][5:]} 周{_weekday(t['date'])}", st.MUTED)
             self._text(r, self.C_NAME, t["name"], None, editable=True)
-            self._text(r, self.C_GC, f"{t['game']} · {t['content']}")
+            self._text(r, self.C_GC, "", None, tip=f"{t.get('game') or ''} · {t.get('content') or ''}")
+            self.table.setCellWidget(r, self.C_GC, self._game_cell(t))
             self._text(r, self.C_TYPE, "日常" if t["type"] == "daily" else "临时", st.MUTED)
             span = self._text(r, self.C_SPAN, main, st.MUTED)
             span.setToolTip(f"{main} {sub}".strip() or "双击填写时间")
@@ -701,12 +799,13 @@ class TasksView(Page):
             self._text(r, self.C_AMOUNT, f"{t['amount']:g}" if t.get("amount") is not None else "", None,
                        editable=True, tip="双击填写本单金额（元），会自动汇总到下方收入统计")
             self._text(r, self.C_STATUS, STATUS_TEXT.get(t["status"], t["status"]), st.RED if aborted else (
-                st.GREEN if t["status"] == "done" else st.ACCENT_DK))
+                st.GREEN if t["status"] == "done" else (st.MUTED if t["status"] in ("todo", "skip") else st.ACCENT_DK)))
             for col in (self.C_FIRST, self.C_LAST, self.C_REC):
                 self.table.setCellWidget(r, col, self._buttons(t, col))
             self._text(r, self.C_NOTE, t.get("note", ""), None, editable=True)
             # 最左边：完成勾选框
             w = QWidget()
+            w.setStyleSheet("background: transparent;")
             h = QHBoxLayout(w)
             h.setContentsMargins(0, 0, 0, 0)
             box = QCheckBox()
@@ -714,12 +813,41 @@ class TasksView(Page):
             box.toggled.connect(lambda on, tid=t["id"]: self.ctrl.set_task_done(tid, on))
             h.addWidget(box, 0, Qt.AlignmentFlag.AlignCenter)
             self.table.setCellWidget(r, self.C_DONE, w)
+            row_bg = QColor("#FFFFFF") if r % 2 == 0 else QColor("#E6F3EC")
+            for col in range(self.table.columnCount()):
+                itm = self.table.item(r, col)
+                if itm is None:
+                    itm = QTableWidgetItem("")
+                    self.table.setItem(r, col, itm)
+                itm.setBackground(row_bg)
         self._loading = False
         plan_amt = sum(t.get("amount") or 0 for t in rows if t["status"] != "aborted")
         done_amt = sum(t.get("amount") or 0 for t in rows if t["status"] == "done")
         fmt = lambda v: f"{v:,.0f}" if float(v).is_integer() else f"{v:,.2f}"
         self.summary.setText(f"{len(rows)} 条 · 用时 {timefmt.fmt_minutes(total_min)} · 金额 ¥{fmt(plan_amt)}（完成 ¥{fmt(done_amt)}）")
         self.summary.setToolTip("金额单位：元。当前筛选范围内：金额合计不含「中断」单；「完成」金额只统计已完成的单")
+
+    def _game_cell(self, t):
+        """游戏列单元格：彩色圆角胶囊游戏名 + 内容文字。胶囊底色按游戏名稳定分配。"""
+        w = QWidget()
+        w.setStyleSheet("background: transparent;")
+        w.setToolTip(f"{t.get('game') or ''} · {t.get('content') or ''}")
+        h = QHBoxLayout(w)
+        h.setContentsMargins(6, 0, 6, 0)
+        h.setSpacing(8)
+        gname = t.get("game") or "未填游戏"
+        bg, fg = game_tag_colors(gname)
+        gl = QLabel(gname)
+        gl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        gl.setStyleSheet(f"QLabel {{ background-color: {bg}; color: {fg}; border-radius: 12px;"
+                         f" padding: 0 11px; font-weight: 600; font-size: 12px; }}")
+        pill_w = gl.sizeHint().width()
+        gl.setFixedSize(pill_w, 24)
+        cl = QLabel(t.get("content") or "")
+        cl.setStyleSheet("color: #2F3E36; font-size: 12px; background: transparent;")
+        h.addWidget(gl, 0)
+        h.addWidget(cl, 1)
+        return w
 
     def _text(self, r, c, text, color=None, editable=False, tip=""):
         item = QTableWidgetItem(text or "")
@@ -788,12 +916,45 @@ class TasksView(Page):
             if v:
                 self.ctrl.update_task(t["id"], status={txt: k for k, txt in STATUS_TEXT.items()}[v])
 
+    def _selected_task_ids(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes() if i.isValid()})
+        out = []
+        for r in rows:
+            t = self._task_at(r)
+            if t and t["id"] not in out:
+                out.append(t["id"])
+        return out
+
     def _menu(self, pos):
-        t = self._task_at(self.table.rowAt(pos.y()))
+        row = self.table.rowAt(pos.y())
+        if row < 0:
+            return
+        selected_rows = {i.row() for i in self.table.selectedIndexes()}
+        if row not in selected_rows:
+            self.table.selectRow(row)
+        ids = self._selected_task_ids()
+        if len(ids) > 1:
+            menu = QMenu(self)
+            menu.addAction(f"删除选中的 {len(ids)} 条任务记录（保留文件）",
+                           lambda: self.delete_selected_batch(ids, False))
+            menu.addAction(f"删除选中的 {len(ids)} 条记录并移文件入回收站",
+                           lambda: self.delete_selected_batch(ids, True))
+            exec_menu(menu, self.table.viewport().mapToGlobal(pos))
+            return
+        t = self._task_at(row)
         if not t:
             return
         menu = self.build_menu(t)
         exec_menu(menu, self.table.viewport().mapToGlobal(pos))
+
+    def delete_selected_batch(self, ids, delete_files=False):
+        if not ids:
+            return
+        if not ask_yes(self, "批量删除任务记录",
+                       f"确定删除选中的 {len(ids)} 条任务记录吗？会同步从「当日计划」移除对应项。\n" +
+                       ("对应截图与录像会移入回收站（可还原）。" if delete_files else "磁盘上的截图与录像文件保留不动。")):
+            return
+        self.ctrl.delete_tasks(ids, delete_files=delete_files)
 
     def build_menu(self, t):
         folder = t.get("folder")
@@ -837,6 +998,7 @@ class TasksView(Page):
 
     def _buttons(self, t, col):
         w = QWidget()
+        w.setStyleSheet("background: transparent;")
         h = QHBoxLayout(w)
         h.setContentsMargins(4, 2, 4, 2)
         h.setSpacing(4)

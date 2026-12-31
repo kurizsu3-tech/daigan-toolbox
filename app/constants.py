@@ -3,7 +3,7 @@ import os
 
 APP_NAME = "代肝工具箱"
 APP_SLUG = "daigan-toolbox"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
 

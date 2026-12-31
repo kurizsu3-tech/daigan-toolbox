@@ -67,23 +67,39 @@ def generate_day(data, d: date):
     return plans[key]
 
 
+def _unstarted(it, data):
+    """计划项未开始：status 为 todo 且关联任务记录里没有时间段和截图（即使已预建 task_id 也算未开始）。"""
+    if it["status"] != "todo":
+        return False
+    tid = it.get("task_id")
+    if not tid:
+        return True
+    for t in data.get("tasks", []):
+        if t.get("id") == tid:
+            return not t.get("segments") and not t.get("shots")
+    return True
+
+
 def sync_daily_items(data, d: date, prune=False):
     """把命中当天、但还不在计划里的日常补进来；手动删掉过的（removed_sources）不补。返回新增项 id。
-    prune=True 时顺便清掉「总表里已停用 / 已删除 / 规则不再命中，而且还没开始」的日常项；
-    已经开始的、已有结果的（done / skip / inprogress / aborted）保留，避免误删历史。"""
+    未开始且未单独改过的日常项始终跟随总表刷新属性（客户已删除时保留原值快照）。
+    prune=True 时才清掉「总表里已停用 / 已删除 / 规则不再命中，而且还没开始」的日常项（控制器默认不裁剪已排计划）。"""
     plan = generate_day(data, d)
+    customers = {c["id"]: c for c in data["customers"]}
+    for it in plan["items"]:
+        if it["type"] == "daily" and _unstarted(it, data) and not it.get("custom"):
+            c = customers.get(it.get("source_id"))
+            if c is not None:
+                for k in ("name", "game", "content", "est_minutes", "icon"):
+                    it[k] = c.get(k)
     if prune:
-        customers = {c["id"]: c for c in data["customers"]}
         kept = []
         for it in plan["items"]:
-            if it["type"] == "daily" and it["status"] == "todo" and not it.get("task_id"):
+            if it["type"] == "daily" and _unstarted(it, data):
                 c = customers.get(it.get("source_id"))
                 due = bool(c and c.get("enabled", True) and is_due(c["schedule"], d))
                 if not due:
                     continue
-                if not it.get("custom"):            # 总表改了内容：还没开始、没单独改过的项跟着刷新
-                    for k in ("name", "game", "content", "est_minutes", "icon"):
-                        it[k] = c.get(k)
             kept.append(it)
         if len(kept) != len(plan["items"]):
             plan["items"] = kept
@@ -114,7 +130,7 @@ def preview_day(data, d: date):
         if it["type"] == "daily":
             c = customers.get(it.get("source_id"))
             due = bool(c and c.get("enabled", True) and is_due(c["schedule"], d))
-            pending = it["status"] == "todo" and not it.get("task_id")
+            pending = _unstarted(it, data)
             if pending:
                 if not due:
                     continue

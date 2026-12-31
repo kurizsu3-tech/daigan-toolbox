@@ -851,7 +851,8 @@ def ask_task_delete(parent, task):
     box.setWindowTitle("删除任务记录")
     box.setIcon(QMessageBox.Icon.Warning)
     box.setText(f"确定删除「{task['date']} {task['name']} · {task['content']}」这条任务记录吗？")
-    box.setInformativeText(f"截图文件夹：{folder}\n「仅删记录」不会动磁盘上的截图和录像。")
+    box.setInformativeText(f"会同步从「当日计划」和「任务表」两处移除该任务。\n"
+                           f"截图文件夹：{folder}\n「仅删记录」不会动磁盘上的截图和录像。")
     b_keep = box.addButton("仅删记录（保留文件）", QMessageBox.ButtonRole.AcceptRole)
     b_trash = box.addButton("连文件一起移入回收站", QMessageBox.ButtonRole.DestructiveRole)
     box.addButton("取消", QMessageBox.ButtonRole.RejectRole)

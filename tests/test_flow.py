@@ -127,15 +127,19 @@ class TestFlow(unittest.TestCase):
         self.assertIsNone(ctrl.current_task())
         self.assertTrue(all(e for _, e in task["segments"]))
 
-    def test_remove_daily_marks_removed_source(self):
+    def test_daily_cannot_remove_from_plan_and_disable_keeps_today(self):
         ctrl, today = self.ctrl, self.ctrl.today()
         c = ctrl.save_customer({"name": "小A", "game": "原神", "content": "日常", "est_minutes": None,
                                 "schedule": new_schedule("daily"), "price": "", "contact": "", "account_note": "", "note": ""})
         item = ctrl.plan()["items"][0]
-        self.assertTrue(ctrl.remove_item(today, item["id"]))
-        ctrl.plan()                                                   # 再同步也不会加回来
-        self.assertEqual(ctrl.plan()["items"], [])
-        self.assertEqual(ctrl.plan()["removed_sources"], [c["id"]])
+        # 日常任务不可在当日计划里直接删除
+        self.assertFalse(ctrl.remove_item(today, item["id"]))
+        self.assertEqual(len(ctrl.plan()["items"]), 1)
+        # 总表停用客户不影响今天已排好的计划项和任务表记录，只影响明天预览
+        ctrl.set_customer_enabled(c["id"], False)
+        self.assertEqual([i["id"] for i in ctrl.plan()["items"]], [item["id"]])
+        tomorrow = today + dt.timedelta(days=1)
+        self.assertNotIn("小A", [i["name"] for i in ctrl.preview_plan(tomorrow)["items"]])
 
     def test_reorder_and_eta(self):
         ctrl, today = self.ctrl, self.ctrl.today()
@@ -151,12 +155,13 @@ class TestFlow(unittest.TestCase):
     def test_toggle_done_from_list(self):
         ctrl, today = self.ctrl, self.ctrl.today()
         a = ctrl.add_temp(today, "a", "g", "c1", 30)
-        ctrl.toggle_done(today, a["id"])                 # 没开始过：直接勾完成，任务表里补一行
+        ctrl.toggle_done(today, a["id"])                 # 加计划时已自动建关联记录；勾选后变为完成
         self.assertEqual(a["status"], "done")
         task = ctrl.store.task(a["task_id"])
         self.assertEqual((task["status"], len(ctrl.data["tasks"])), ("done", 1))
-        ctrl.toggle_done(today, a["id"])                 # 再点一下取消完成：空记录收回，回到待办
-        self.assertEqual((a["status"], a["task_id"], ctrl.data["tasks"]), ("todo", None, []))
+        ctrl.toggle_done(today, a["id"])                 # 再点一下取消完成：未计时回到待开始，记录同步保留
+        self.assertEqual((a["status"], task["status"], a["task_id"] == task["id"], len(ctrl.data["tasks"])),
+                         ("todo", "todo", True, 1))
         b = ctrl.add_temp(today, "b", "g", "c2", 30)
         ctrl.start_task(today, b["id"])
         ctrl.next_step()

@@ -35,6 +35,7 @@ class Controller(QObject):
         self._picker = None       # 正在显示的框选层，避免热键连按叠出多个
         self._day = date.today()
         self._recording_task_id = None      # 这次录制属于哪个任务（停止时据此归档）
+        self._pending_deleted_tasks = {}    # 删任务时录像还在停写：task_id -> 快照，用于录像归档到原文件夹
         self._media = None        # 网页视频控制后端，首次使用时才创建
         self._overtime_warned = set()
         self._last_disk_warn = 0.0
@@ -86,9 +87,12 @@ class Controller(QObject):
             pass
         moved = S.rollover(self.data, today)
         self._ensure_plan(today)
+        sync_added = self.startup_sync_today()
         self._day_timer.start()
         self._timer.start()
         notes = []
+        if sync_added:
+            notes.append(f"启动同步检查：已将 {sync_added} 项总表日常任务补进今天的计划和任务表")
         if moved:
             names = {m[2]: m[0] for m in moved}
             notes.append(f"有 {len(names)} 个之前没做完的临时任务顺延到了今天")
@@ -104,11 +108,86 @@ class Controller(QObject):
         self.store.save()
         return notes
 
+    def startup_sync_today(self):
+        """每次启动做一次同步检查：清理旧版本残留在今日计划 removed_sources 里的客户 id，
+        把总表中「启用且今天命中规则」的客户全部补进今日计划并关联任务表记录。返回本次补进的新增项数。
+        运行中不重复清 removed_sources，不影响用户在任务表手动删除后不立即复活的规则。"""
+        today = self.today()
+        plan = self._ensure_plan(today)
+        due_sources = {c["id"] for c in self.data.get("customers", [])
+                       if c.get("enabled", True) and S.is_due(c.get("schedule") or {}, today)}
+        removed = list(plan.get("removed_sources") or [])
+        kept_removed = [sid for sid in removed if sid not in due_sources]
+        if len(kept_removed) != len(removed):
+            plan["removed_sources"] = kept_removed
+            self.store.save()
+        before_ids = {it["id"] for it in plan["items"]}
+        self._ensure_plan(today)
+        added = sum(1 for it in plan["items"] if it["id"] not in before_ids)
+        return added
+
     def _ensure_plan(self, d):
         plan = S.generate_day(self.data, d)
+        before_ids = {it["id"] for it in plan["items"]}
         plan["initialized"] = True
-        S.sync_daily_items(self.data, d, prune=d >= self.today())
+        # 已排进计划的项目不因总表停用/删除/改规则而被自动移走（prune=False），总表启停删只影响后续日期自动排入
+        S.sync_daily_items(self.data, d, prune=False)
+        if d == self.today():
+            # 日常任务只在「当天」自动创建进任务表；未来日期只在计划里预览/存在，不提前建任务记录
+            self._sync_tasks_for_plan(d, plan, before_ids)
         return plan
+
+    def _ensure_task_for_item(self, date_iso, it):
+        """确保计划项在任务表里有关联任务记录；返回 (task, 是否新建)。"""
+        task = self.store.task(it.get("task_id")) if it.get("task_id") else None
+        if task is None or task.get("plan_item_id") != it["id"]:
+            task = new_task(date_iso, it)
+            task["status"] = it.get("status") or "todo"
+            self.data["tasks"].append(task)
+            self.store.invalidate_tasks()
+            it["task_id"] = task["id"]
+            return task, True
+        return task, False
+
+    def _sync_tasks_for_plan(self, d, plan, before_ids=None):
+        """今日计划项与任务表自动同步：今日项建任务记录；裁剪项清理未开始的空记录；顺延占位原项不重复建行。"""
+        changed = False
+        after_ids = {it["id"] for it in plan["items"]}
+        pruned_ids = (set(before_ids or ()) - after_ids)
+        items_by_id = {it["id"]: it for p in self.data.get("plans", {}).values() for it in p.get("items", [])}
+
+        # 跨天顺延占位原项的空任务记录一并清掉（只清完全没计时也没截图的 todo 占位，绝不动历史任务）
+        carried_ids = {it["id"] for it in items_by_id.values() if it.get("carried_to") and it.get("status") == "todo"}
+        if carried_ids or pruned_ids:
+            keep = []
+            for t in self.data.get("tasks", []):
+                pid = t.get("plan_item_id")
+                is_empty_placeholder = not t.get("segments") and not t.get("shots") and t.get("status") in ("todo", "skip")
+                if is_empty_placeholder and pid in (carried_ids | pruned_ids):
+                    if pid in carried_ids and items_by_id[pid].get("task_id") == t["id"]:
+                        items_by_id[pid]["task_id"] = None
+                    changed = True
+                    continue
+                keep.append(t)
+            if changed:
+                self.data["tasks"] = keep
+                self.store.invalidate_tasks()
+
+        for it in plan["items"]:
+            if it.get("carried_to") and it.get("status") == "todo":
+                it["task_id"] = None
+                continue
+            task, created = self._ensure_task_for_item(d.isoformat(), it)
+            changed = changed or created
+            for k in ("name", "game", "content", "est_minutes", "icon"):
+                if task.get(k) != it.get(k):
+                    task[k] = it.get(k)
+                    changed = True
+            if it.get("status") in ("todo", "skip") and task.get("status") != it["status"] and not task.get("segments"):
+                task["status"] = it["status"]
+                changed = True
+        if changed:
+            self.store.save()
 
     def _check_day(self):
         today = date.today()
@@ -187,18 +266,138 @@ class Controller(QObject):
         it = new_plan_item("temp", name or "临时任务", game or "", content or "", est, icon=icon)
         it["root_id"] = it["id"]
         plan["items"].append(it)
+        self._ensure_task_for_item(d.isoformat(), it)
         self.store.save()
         self.changed.emit()
+        self.taskChanged.emit()
         return it
 
     def remove_item(self, d, item_id):
+        return self.remove_items(d, [item_id]) > 0
+
+    def remove_items(self, d, item_ids):
+        """从当日计划移除临时任务项并同步删除任务表关联记录。日常任务不可在计划侧直接删除（请到总表管理）。"""
         d = self._as_day(d)
-        plan, it = self.store.plan_item(d.isoformat(), item_id)
-        if not it or it["status"] == "inprogress":
+        plan = self.store.plan(d.isoformat())
+        if not plan:
+            return 0
+        req = set(item_ids or [])
+        matched = [it for it in plan["items"] if it["id"] in req]
+        temp_items = [it for it in matched if it.get("type") == "temp"]
+        skipped_daily = len(matched) - len(temp_items)
+        n_items, _nt, _failed = (self._sync_delete(item_refs=[(d.isoformat(), it["id"]) for it in temp_items],
+                                                   delete_files=False) if temp_items else (0, 0, 0))
+        if skipped_daily and not n_items:
+            self.toast.emit("warn", "日常任务不能直接在当日计划里删除，请到「总表」停用或删除对应客户")
+        elif n_items:
+            msg = f"已删除 {n_items} 项任务（当日计划与任务表同步移除，文件保留）"
+            if skipped_daily:
+                msg += f"；{skipped_daily} 项日常任务已跳过（请到总表管理）"
+            self.toast.emit("info", msg)
+        return n_items
+
+    def _sync_delete(self, item_refs=None, task_ids=None, delete_files=False):
+        """统一同步删除核心：把计划项 id 和任务 id 的双向关联找全后一起从两处移除。
+        返回 (移除计划项数, 删除任务记录数, 文件回收失败数)。录像未落盘的保留任务快照供停止回调归档。"""
+        iid_set = {iid for _d, iid in (item_refs or [])}
+        tid_set = set(task_ids or [])
+        for _ in range(4):          # 双向关联扩散直到收敛（一般 1~2 轮就够）
+            before = (len(iid_set), len(tid_set))
+            for p in self.data.get("plans", {}).values():
+                for it in p.get("items", []):
+                    if it["id"] in iid_set and it.get("task_id"):
+                        tid_set.add(it["task_id"])
+                    if it.get("task_id") and it["task_id"] in tid_set:
+                        iid_set.add(it["id"])
+            for t in self.data.get("tasks", []):
+                if t["id"] in tid_set and t.get("plan_item_id"):
+                    iid_set.add(t["plan_item_id"])
+                if t.get("plan_item_id") in iid_set:
+                    tid_set.add(t["id"])
+            if (len(iid_set), len(tid_set)) == before:
+                break
+
+        removed_tasks = [t for t in self.data.get("tasks", []) if t["id"] in tid_set]
+        removed_items_count = sum(1 for p in self.data.get("plans", {}).values()
+                                  for it in p.get("items", []) if it["id"] in iid_set)
+        if not removed_tasks and not removed_items_count:
+            return 0, 0, 0
+
+        if self.current_task() or self.data.get("current"):
+            cur = self.data.get("current") or {}
+            if cur.get("task_id") in tid_set or cur.get("item_id") in iid_set:
+                self.flush_note()
+                self.data["current"] = None
+
+        for t in removed_tasks:
+            if t["segments"] and t["segments"][-1][1] is None:
+                t["segments"][-1][1] = now_iso()
+            self._pending_deleted_tasks[t["id"]] = t
+            self._maybe_stop_record(t)
+        self.data["tasks"] = [t for t in self.data["tasks"] if t["id"] not in tid_set]
+        self.store.invalidate_tasks()
+
+        for p in self.data.get("plans", {}).values():
+            kept = []
+            for it in p.get("items", []):
+                if it["id"] in iid_set:
+                    if it.get("type") == "daily" and it.get("source_id") and it["source_id"] not in p["removed_sources"]:
+                        p["removed_sources"].append(it["source_id"])
+                else:
+                    kept.append(it)
+            p["items"] = kept
+
+        failed = self._recycle_tasks_files(removed_tasks) if delete_files else 0
+        self.store.save()
+        self.taskChanged.emit()
+        self.changed.emit()
+        return removed_items_count, len(removed_tasks), failed
+
+    def _recycle_tasks_files(self, tasks):
+        """把指定任务在截图根目录内的文件夹 / 录像文件移入回收站，返回失败处数。"""
+        root = self.settings["root_path"]
+        failed = 0
+        recycled_dirs = []
+        for task in tasks:
+            folder = task.get("folder")
+            if folder and folder not in recycled_dirs and os.path.isdir(folder) and self._inside_roots(folder, [root]):
+                if win32util.move_to_recycle_bin(folder):
+                    recycled_dirs.append(folder)
+                else:
+                    failed += 1
+        for task in tasks:
+            rec = task.get("record_path")
+            if not rec or not os.path.isfile(rec):
+                continue
+            nrec = os.path.normcase(os.path.abspath(rec))
+            if any(nrec.startswith(os.path.normcase(os.path.abspath(d)) + os.sep) for d in recycled_dirs):
+                continue      # 已在刚才整个回收的文件夹里
+            if self._inside_roots(rec, [root]) and not win32util.move_to_recycle_bin(rec):
+                failed += 1
+        return failed
+
+    PLAN_SORT_MODES = (
+        ("status", "未完成优先"),
+        ("est_asc", "预计用时：短 → 长"),
+        ("est_desc", "预计用时：长 → 短"),
+        ("name", "按客户名称排序"),
+    )
+
+    def sort_plan(self, d, mode):
+        """对计划列表排序（保持同组内原有相对顺序的稳定排序）。mode 见 PLAN_SORT_MODES。"""
+        plan = self.plan(self._as_day(d))
+        items = plan["items"]
+        if mode == "status":
+            rank = {"inprogress": 0, "todo": 1, "skip": 3, "aborted": 4, "done": 5}
+            items.sort(key=lambda it: rank.get(it["status"], 2))
+        elif mode == "est_asc":
+            items.sort(key=lambda it: it.get("est_minutes") or 10 ** 9)
+        elif mode == "est_desc":
+            items.sort(key=lambda it: -(it.get("est_minutes") or 0))
+        elif mode == "name":
+            items.sort(key=lambda it: it.get("name") or "")
+        else:
             return False
-        if it["type"] == "daily" and it.get("source_id") and it["source_id"] not in plan["removed_sources"]:
-            plan["removed_sources"].append(it["source_id"])
-        plan["items"].remove(it)
         self.store.save()
         self.changed.emit()
         return True
@@ -221,8 +420,14 @@ class Controller(QObject):
         if not it or it["status"] == "inprogress":
             return
         it["status"] = status
+        task = self.store.task(it.get("task_id")) if it.get("task_id") else None
+        if task:
+            task["status"] = status
+            if task["status"] != "inprogress" and task["segments"] and task["segments"][-1][1] is None:
+                task["segments"][-1][1] = now_iso()
         self.store.save()
         self.changed.emit()
+        self.taskChanged.emit()
 
     def toggle_skip(self, d, item_id):
         d = self._as_day(d)
@@ -272,24 +477,16 @@ class Controller(QObject):
         is_current = bool(self.current_item() and self.current_item()["id"] == item_id)
         task = self.store.task(it["task_id"]) if it.get("task_id") else None
         if it["status"] == "done":
-            if task and not task["segments"] and not task["shots"]:
-                # 从没开始过、只是勾了一下：取消后把补出来的那条空记录收回
-                self.data["tasks"].remove(task)
-                self.store.invalidate_tasks()
-                it["task_id"], task = None, None
-                it["status"] = "todo"
-            else:
-                it["status"] = "inprogress"
-                if task:
-                    task["status"] = "inprogress"
-            if is_current:
-                self.data["current"]["step"] = STEP_WORK
+            # 取消完成：计过时的回到进行中（暂停态），没计时过的回到待开始；两处记录保持同步
+            it["status"] = "inprogress" if (task and task["segments"]) else "todo"
+            if task:
+                task["status"] = it["status"]
+                if task["segments"] and task["segments"][-1][1] is None:
+                    task["segments"][-1][1] = now_iso()
+            if is_current and self.data.get("current"):
+                self.data["current"]["step"] = STEP_WORK if task and task["segments"] else STEP_FIRST
         else:
-            if task is None:
-                task = new_task(d.isoformat(), it)
-                self.data["tasks"].append(task)
-                self.store.invalidate_tasks()
-                it["task_id"] = task["id"]
+            task, _ = self._ensure_task_for_item(d.isoformat(), it)
             if task["segments"] and task["segments"][-1][1] is None:
                 task["segments"][-1][1] = now_iso()
             task["status"] = "done"
@@ -310,14 +507,17 @@ class Controller(QObject):
             return None
         if it["status"] == "done":
             return None
-        if it["status"] == "inprogress" and it.get("task_id") and self.store.task(it["task_id"]):
-            task = self.store.task(it["task_id"])
+        linked = self.store.task(it.get("task_id")) if it.get("task_id") else None
+        if linked and linked.get("plan_item_id") == it["id"] and (
+                it["status"] == "inprogress" or not linked.get("segments")):
+            task = linked
+            task["status"] = "inprogress"
         else:
             task = new_task(d.isoformat(), it)
             self.data["tasks"].append(task)
             self.store.invalidate_tasks()
-            it["status"] = "inprogress"
             it["task_id"] = task["id"]
+        it["status"] = "inprogress"
         self.data["current"] = {"date": d.isoformat(), "item_id": it["id"], "task_id": task["id"],
                                 "step": STEP_LOGIN if not task["segments"] else STEP_WORK}
         self.store.save()
@@ -666,39 +866,23 @@ class Controller(QObject):
         self.changed.emit()
 
     def delete_task(self, task_id, delete_files=False):
-        """删除任务表中的一条记录；delete_files=True 时把任务文件夹里属于根目录的文件一并移入回收站。"""
-        task = self.store.task(task_id)
-        if not task:
-            return False
-        if self.current_task() and self.current_task()["id"] == task_id:
-            self.flush_note()
-            self.data["current"] = None
-        self.data["tasks"].remove(task)
-        self.store.invalidate_tasks()
-        for plan in self.data.get("plans", {}).values():
-            for it in plan.get("items", []):
-                if it.get("task_id") == task_id:
-                    it["task_id"] = None
-                    if it["status"] == "inprogress":
-                        it["status"] = "todo"
-        failed = 0
-        if delete_files:
-            root = self.settings["root_path"]
-            folder = task.get("folder")
-            if folder and os.path.isdir(folder) and self._inside_roots(folder, [root]):
-                if not win32util.move_to_recycle_bin(folder):
-                    failed += 1
-            rec = task.get("record_path")
-            if rec and os.path.isfile(rec) and self._inside_roots(rec, [root]):
-                if not win32util.move_to_recycle_bin(rec):
-                    failed += 1
-        self.store.save()
-        self.taskChanged.emit()
-        self.changed.emit()
-        self.toast.emit("warn" if failed else "info",
-                        "任务记录已删除" + (f"，但有 {failed} 处文件没能移入回收站（保留在磁盘）" if failed else
-                                            ("，相关文件已移入回收站" if delete_files else "（文件保留在磁盘）")))
-        return True
+        """删除任务表中的一条记录，并同步从当日计划移除对应项。delete_files=True 时根目录内文件移入回收站。"""
+        return self.delete_tasks([task_id], delete_files=delete_files) > 0
+
+    def delete_tasks(self, task_ids, delete_files=False):
+        """批量删除任务表记录，并同步从当日计划移除对应计划项。返回删除的任务记录数。"""
+        id_set = set(task_ids or [])
+        _ni, n_tasks, failed = self._sync_delete(item_refs=None, task_ids=list(id_set), delete_files=delete_files)
+        if not n_tasks:
+            return 0
+        head = "任务记录已删除" if n_tasks == 1 else f"已删除 {n_tasks} 条任务记录"
+        if _ni > 0:
+            head += "，已同步移出当日计划"
+        if failed:
+            self.toast.emit("warn", head + f"（但有 {failed} 处文件没能移入回收站，保留在磁盘）")
+        else:
+            self.toast.emit("info", head + ("，文件已移入回收站" if delete_files else "，截图与录像文件保留"))
+        return n_tasks
 
     # ---------- 截图清理 ----------
     def scan_cleanup(self, mode=0, days=30):
@@ -848,17 +1032,18 @@ class Controller(QObject):
         task = self.store.task(task_id)
         if not task:
             return
-        _, item = self.store.plan_item(task["date"], task["plan_item_id"])
+        old_date = task["date"]
+        _, item = self.store.plan_item(old_date, task["plan_item_id"])
         for k in self.TASK_FIELDS:
             if k in fields:
                 task[k] = fields[k]
         if "status" in fields:
             task["status"] = fields["status"]
-            if task["status"] == "done" and task["segments"] and task["segments"][-1][1] is None:
+            if task["status"] != "inprogress" and task["segments"] and task["segments"][-1][1] is None:
                 task["segments"][-1][1] = now_iso()
         if "segments" in fields:
             task["segments"] = [list(s) for s in fields["segments"]]
-            if task["segments"] and task["segments"][-1][1] is None and task["status"] == "done":
+            if task["segments"] and task["segments"][-1][1] is None and task["status"] != "inprogress":
                 task["segments"][-1][1] = now_iso()
         if item is not None and item.get("task_id") == task_id:
             for k in ("name", "game", "content", "note", "est_minutes", "icon", "amount"):
@@ -866,8 +1051,8 @@ class Controller(QObject):
                     item[k] = fields[k]
             if any(k in fields for k in ("name", "game", "content", "est_minutes", "icon")):
                 item["custom"] = not sync_customer
-            if "status" in fields:
-                item["status"] = {"done": "done", "inprogress": "inprogress"}.get(task["status"], "aborted")
+            if "status" in fields and task["status"] in ("todo", "skip", "inprogress", "done", "aborted"):
+                item["status"] = task["status"]
         if sync_customer and task.get("type") == "daily" and task.get("source_id"):
             c = self.store.customer(task["source_id"])
             if c:
@@ -880,11 +1065,12 @@ class Controller(QObject):
             self.taskChanged.emit()
 
     def set_task_done(self, task_id, done):
-        """任务表里的勾选框：勾上 = 完成，取消 = 回到进行中。"""
+        """任务表里的勾选框：勾上 = 完成，取消 = 回到进行中（从未计时的回到待开始）。"""
         task = self.store.task(task_id)
         if not task:
             return
-        self.update_task(task_id, status="done" if done else "inprogress")
+        next_st = "done" if done else ("inprogress" if task.get("segments") else "todo")
+        self.update_task(task_id, status=next_st)
 
     def go_step(self, step):
         if self.step is None:
@@ -1011,6 +1197,7 @@ class Controller(QObject):
             new["note"] = it.get("note") or ""
             new["amount"] = it.get("amount")
             dst_plan["items"].append(new)
+            self._ensure_task_for_item(dst_day.isoformat(), new)
             existing.add(key)
             added += 1
         self.store.save()
@@ -1035,6 +1222,7 @@ class Controller(QObject):
         new["note"] = src.get("note") or ""
         new["amount"] = src.get("amount")
         dst_plan["items"].append(new)
+        self._ensure_task_for_item(dst_day.isoformat(), new)
         self.store.save()
         self.changed.emit()
         return new
@@ -1142,7 +1330,10 @@ class Controller(QObject):
             self.obs.stop_record()
 
     def _on_record_stopped(self, path):
-        task = self.store.task(self._recording_task_id) if self._recording_task_id else None
+        rid = self._recording_task_id
+        task = self.store.task(rid) if rid else None
+        if task is None and rid and rid in self._pending_deleted_tasks:
+            task = self._pending_deleted_tasks.pop(rid)     # 任务记录已删：仍归档回它原来的任务文件夹
         if task is None:
             task = self.current_task()          # 在 OBS 里手动开录的，也归到当前任务
         self._recording_task_id = None
