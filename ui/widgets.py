@@ -1,21 +1,22 @@
-"""自绘控件（科幻工业风）：切角面板、斜纹警示条、点阵网格、HUD 进度条、标签页、状态框、吐司、Logo、角色立绘。"""
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+"""自绘控件：圆角玻璃卡片、胶囊导航、平滑进度条、对话气泡、Toast、Logo 与动态角色立绘。"""
+import math
+
+from PySide6.QtCore import (Property, QEasingCurve, QElapsedTimer, QPoint, QPointF, QRect, QRectF, QSize, Qt,
+                            QTimer, QVariantAnimation, QPropertyAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QFontMetrics, QGuiApplication, QIcon, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QPixmap, QPolygonF)
+                           QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import assets, style as st
 
 
-# ----------------------------------------------------------------- 几何
 def chamfer_path(rect, cut=14, corner="tr"):
-    """直角矩形，切掉一个角（默认右上）。"""
     x1, y1, x2, y2 = rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1
     if corner == "tr":
         pts = [(x1, y1), (x2 - cut, y1), (x2, y1 + cut), (x2, y2), (x1, y2)]
     elif corner == "bl":
         pts = [(x1, y1), (x2, y1), (x2, y2), (x1 + cut, y2), (x1, y2 - cut)]
-    else:                                    # 左上
+    else:
         pts = [(x1 + cut, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1 + cut)]
     path = QPainterPath()
     path.addPolygon(QPolygonF([QPointF(x, y) for x, y in pts]))
@@ -24,7 +25,6 @@ def chamfer_path(rect, cut=14, corner="tr"):
 
 
 def paint_dotgrid(p, rect, color, spacing=14, r=1.0):
-    """点阵网格（官网浅底 / 深底上都有的那层纹理）。"""
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(color)
     y = rect.top() + spacing / 2
@@ -37,7 +37,6 @@ def paint_dotgrid(p, rect, color, spacing=14, r=1.0):
 
 
 def paint_hazard(p, rect, a=st.INK, b=st.ACCENT, width=6):
-    """斜纹警示条：两种颜色交替的 45° 条纹。"""
     p.save()
     p.setClipRect(rect)
     p.fillRect(rect, b)
@@ -53,24 +52,18 @@ def paint_hazard(p, rect, a=st.INK, b=st.ACCENT, width=6):
 
 
 def paint_gradient_bar(p, rect, colors=st.HUD_GRADIENT, vertical=False):
-    """青→绿→品红→黄 的微渐变条。"""
-    n = len(colors)
+    grad = QLinearGradient(rect.topLeft(), rect.bottomLeft() if vertical else rect.topRight())
     for i, c in enumerate(colors):
-        if vertical:
-            r = QRect(rect.left(), rect.top() + rect.height() * i // n, rect.width(), rect.height() // n + 1)
-        else:
-            r = QRect(rect.left() + rect.width() * i // n, rect.top(), rect.width() // n + 1, rect.height())
-        p.fillRect(r, QColor(c))
+        grad.setColorAt(i / max(1, len(colors) - 1), QColor(c))
+    p.fillRect(rect, grad)
 
 
 def bracket(text):
-    """HUD 括号式标签：[ REC ]"""
     return f"[ {text} ]"
 
 
-# ----------------------------------------------------------------- 切角面板
 class ChamferPanel(QWidget):
-    """白底或炭黑底的面板，右上角切掉一块。子控件照常放进它的布局里。"""
+    """兼容原类名的圆角玻璃卡片：半透明白底、浅绿细边，无切角。"""
 
     def __init__(self, dark=False, cut=16, parent=None):
         super().__init__(parent)
@@ -80,37 +73,30 @@ class ChamferPanel(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = chamfer_path(self.rect().adjusted(0, 0, -1, -1), self.cut)
-        p.fillPath(path, st.PANEL if self.dark else st.CARD)
-        if self.dark:
-            paint_dotgrid(p, self.rect(), QColor(255, 255, 255, 22), 16, 1.1)
-        p.setPen(QPen(st.INK, 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
-        if not self.dark:                       # 右上角的小黄三角，呼应切角
-            w, h = self.width(), self.height()
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(st.ACCENT)
-            p.drawPolygon(QPolygonF([QPointF(w - self.cut - 1, 0), QPointF(w - 1, self.cut), QPointF(w - self.cut - 1, self.cut)]))
+        r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(47, 80, 62, 12))
+        p.drawRoundedRect(r.adjusted(0, 2, 0, 2), 16, 16)
+        p.setBrush(QColor(255, 255, 255, 218) if not self.dark else QColor(247, 252, 249, 222))
+        p.setPen(QPen(QColor("#DCEAE2"), 1))
+        p.drawRoundedRect(r, 16, 16)
         p.end()
 
 
-# ----------------------------------------------------------------- 斜纹警示条
 class HazardStripe(QWidget):
-    def __init__(self, height=6, parent=None, a=st.INK, b=st.ACCENT, width=6):
+    def __init__(self, height=4, parent=None, a=st.ACCENT, b=st.ACCENT_2, width=6):
         super().__init__(parent)
-        self.a, self.b, self.width = a, b, width
+        self.a, self.b = a, b
         self.setFixedHeight(height)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_hazard(p, self.rect(), self.a, self.b, self.width)
+        paint_gradient_bar(p, self.rect(), [self.a.name(), self.b.name()])
         p.end()
 
 
-# ----------------------------------------------------------------- HUD 渐变条
 class GradientBar(QWidget):
     def __init__(self, height=3, parent=None):
         super().__init__(parent)
@@ -123,19 +109,42 @@ class GradientBar(QWidget):
         p.end()
 
 
-# ----------------------------------------------------------------- 进度条
 class StripedProgress(QWidget):
-    """细条 HUD 进度：黑框、黄条、四格刻度；超时变橙。"""
+    """圆角平滑进度条：薄荷渐变填充，数值变化时平滑过渡。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._v, self._over = 0.0, False
-        self.setFixedHeight(10)
+        self._v = 0.0
+        self._display = 0.0
+        self._over = False
+        self._motion = True
+        self.setFixedHeight(8)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+
+    def _on_anim(self, val):
+        self._display = float(val)
+        self.update()
+
+    def set_motion_enabled(self, enabled):
+        self._motion = bool(enabled)
 
     def set_value(self, v):
-        self._v = max(0.0, min(1.0, v))
-        self.update()
+        v = max(0.0, min(1.0, v))
+        if abs(v - self._v) < 1e-6:
+            return
+        self._v = v
+        self._anim.stop()
+        if not self._motion:
+            self._display = v
+            self.update()
+            return
+        self._anim.setStartValue(self._display)
+        self._anim.setEndValue(v)
+        self._anim.start()
 
     def set_over(self, on):
         self._over = bool(on)
@@ -147,55 +156,92 @@ class StripedProgress(QWidget):
         w, h = self.width(), self.height()
         r = QRectF(0, 0, w, h)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(st.CARD)
-        p.drawRect(r)
-        fill_w = max(0.0, (w - 2) * self._v)
-        p.setBrush(st.ORANGE if self._over else st.ACCENT)
-        p.drawRect(QRectF(1, 1, fill_w, h - 2))
-        p.setBrush(st.INK)
-        for i in range(1, 4):                  # 25% 刻度
-            x = 1 + (w - 2) * i / 4
-            p.drawRect(QRectF(x, h / 2 - 2, 1, 4))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(st.INK, 1))
-        p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+        p.setBrush(QColor("#E4EFE8"))
+        p.drawRoundedRect(r, h / 2, h / 2)
+        fill_w = max(0.0, w * self._display)
+        if fill_w > 1:
+            grad = QLinearGradient(0, 0, w, 0)
+            grad.setColorAt(0, st.ORANGE if self._over else st.ACCENT)
+            grad.setColorAt(1, QColor("#F0B47E") if self._over else st.ACCENT_2)
+            p.setBrush(grad)
+            p.drawRoundedRect(QRectF(0, 0, max(h, fill_w), h), h / 2, h / 2)
         p.end()
 
 
-# ----------------------------------------------------------------- 标签页（横向导航）
 class RibbonTabs(QWidget):
-    """直角标签：选中 = 黑底白字 + 底部四色微渐变；悬停 = 浅黄。"""
+    """圆角胶囊分段导航：浅色底槽 + 白色选中滑块平滑移动。"""
 
     changed = Signal(str)
 
     def __init__(self, items, parent=None):
-        """items: [(key, 文字, 图标名), ...]"""
         super().__init__(parent)
         self.items = items
         self.current = items[0][0]
         self._hover = None
         self.setMouseTracking(True)
-        self.setFixedHeight(40)
+        self.setFixedHeight(42)
         self.setFont(st.font(13, True))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = self._layout()
+        first = lay[0]
+        self._from_x, self._from_w = float(first[2]), float(first[3])
+        self._to_x, self._to_w = self._from_x, self._from_w
+        self._t = 1.0
+        self._motion_enabled = True
+        self._anim = QPropertyAnimation(self, b"animT", self)
+        self._anim.setDuration(200)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+    def _get_t(self):
+        return self._t
+
+    def _set_t(self, v):
+        self._t = float(v)
+        self.update()
+
+    animT = Property(float, _get_t, _set_t)
 
     def _layout(self):
         fm = QFontMetrics(self.font())
-        x, out = 0, []
+        x, out = 5.0, []
         for key, text, _ic in self.items:
-            w = 12 + 18 + 6 + fm.horizontalAdvance(text) + 14
+            w = 13 + 18 + 6 + fm.horizontalAdvance(text) + 14
             out.append((key, text, x, w))
-            x += w + 4
+            x += w + 3
         return out
+
+    def _target_rect(self, key):
+        for k, _text, x, w in self._layout():
+            if k == key:
+                return float(x), float(w)
+        return self._to_x, self._to_w
 
     def sizeHint(self):
         lay = self._layout()
-        return QSize(lay[-1][2] + lay[-1][3] + 4, 40)
+        return QSize(int(lay[-1][2] + lay[-1][3] + 5), 42)
 
-    def set_current(self, key, emit=True):
-        if key == self.current:
+    def set_motion_enabled(self, enabled):
+        self._motion_enabled = bool(enabled)
+
+    def set_current(self, key, emit=True, instant=False):
+        if key == self.current and not instant:
             return
+        cur_x = self._from_x + (self._to_x - self._from_x) * self._t
+        cur_w = self._from_w + (self._to_w - self._from_w) * self._t
+        target_x, target_w = self._target_rect(key)
         self.current = key
+        self._anim.stop()
+        if instant or not self._motion_enabled:
+            self._from_x = self._to_x = target_x
+            self._from_w = self._to_w = target_w
+            self._t = 1.0
+        else:
+            self._from_x, self._from_w = cur_x, cur_w
+            self._to_x, self._to_w = target_x, target_w
+            self._t = 0.0
+            self._anim.setStartValue(0.0)
+            self._anim.setEndValue(1.0)
+            self._anim.start()
         self.update()
         if emit:
             self.changed.emit(key)
@@ -207,15 +253,17 @@ class RibbonTabs(QWidget):
         return None
 
     def mousePressEvent(self, e):
-        key = self._key_at(e.position().x())
-        if key:
-            self.set_current(key)
+        if e.button() == Qt.MouseButton.LeftButton:
+            key = self._key_at(e.position().x())
+            if key:
+                self.set_current(key)
 
     def mouseMoveEvent(self, e):
         key = self._key_at(e.position().x())
         if key != self._hover:
             self._hover = key
             self.update()
+        super().mouseMoveEvent(e)
 
     def leaveEvent(self, _e):
         self._hover = None
@@ -225,28 +273,67 @@ class RibbonTabs(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         h = self.height()
-        for key, text, x, w in self._layout():
+        track = QRectF(0.5, 0.5, self.width() - 1, h - 1)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(232, 244, 237, 228))
+        p.drawRoundedRect(track, h / 2 - 1, h / 2 - 1)
+
+        x = self._from_x + (self._to_x - self._from_x) * self._t
+        w = self._from_w + (self._to_w - self._from_w) * self._t
+        pill = QRectF(x, 3.5, w, h - 7)
+        p.setBrush(QColor(47, 93, 73, 20))
+        p.drawRoundedRect(pill.translated(0, 1.5), (h - 7) / 2, (h - 7) / 2)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawRoundedRect(pill, (h - 7) / 2, (h - 7) / 2)
+
+        for key, text, tx, tw in self._layout():
             active, hover = key == self.current, key == self._hover
-            r = QRectF(x + 0.5, 3.5, w - 1, h - 7)
-            p.setPen(QPen(st.INK, 1))
-            p.setBrush(st.INK if active else (st.ACCENT_LT if hover else st.CARD))
-            p.drawRect(r)
-            p.drawPixmap(QRect(x + 12, (h - 18) // 2, 18, 18), assets.pixmap(self._icon_of(key), 18))
+            color = st.ACCENT_DK if (active or hover) else st.INK_SOFT
+            self._draw_nav_icon(p, key, tx + 22, h / 2, color)
             p.setFont(self.font())
-            p.setPen(QColor("#FFFFFF") if active else st.INK)
-            p.drawText(QRect(x + 12 + 18 + 6, 0, w, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
-            if active:
-                paint_gradient_bar(p, QRect(x, h - 4, w, 3))
+            p.setPen(color)
+            p.drawText(QRectF(tx + 13 + 18 + 6, 0, tw - 35, h),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
         p.end()
+
+    @staticmethod
+    def _draw_nav_icon(p, key, cx, cy, color):
+        p.save()
+        p.setPen(QPen(color, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if key == "plan":
+            p.drawRoundedRect(QRectF(cx - 6.5, cy - 6, 13, 13.5), 2.5, 2.5)
+            p.drawLine(QPointF(cx - 3, cy - 7.5), QPointF(cx + 3, cy - 7.5))
+            p.drawLine(QPointF(cx - 3.5, cy - 1), QPointF(cx + 3.5, cy - 1))
+            p.drawLine(QPointF(cx - 3.5, cy + 3), QPointF(cx + 1.5, cy + 3))
+        elif key == "customers":
+            p.drawRoundedRect(QRectF(cx - 7, cy - 6, 14, 12.5), 2.5, 2.5)
+            p.drawLine(QPointF(cx - 3.5, cy - 1.8), QPointF(cx + 3.5, cy - 1.8))
+            p.drawLine(QPointF(cx - 3.5, cy + 2), QPointF(cx + 1.5, cy + 2))
+        elif key == "calendar":
+            p.drawRoundedRect(QRectF(cx - 7, cy - 5.5, 14, 12), 2.5, 2.5)
+            p.drawLine(QPointF(cx - 7, cy - 1.5), QPointF(cx + 7, cy - 1.5))
+            p.drawLine(QPointF(cx - 3.5, cy - 7), QPointF(cx - 3.5, cy - 4))
+            p.drawLine(QPointF(cx + 3.5, cy - 7), QPointF(cx + 3.5, cy - 4))
+        elif key == "tasks":
+            for dy in (-4.5, 0, 4.5):
+                p.setBrush(color)
+                p.drawEllipse(QPointF(cx - 5.5, cy + dy), 1.1, 1.1)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawLine(QPointF(cx - 2.2, cy + dy), QPointF(cx + 6.5, cy + dy))
+        else:
+            for dy, kx in ((-4.5, 2.0), (0, -2.0), (4.5, 2.8)):
+                p.drawLine(QPointF(cx - 6.5, cy + dy), QPointF(cx + 6.5, cy + dy))
+                p.setBrush(color)
+                p.drawEllipse(QPointF(cx + kx, cy + dy), 2.1, 2.1)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+        p.restore()
 
     def _icon_of(self, key):
         return next(ic for k, _t, ic in self.items if k == key)
 
 
-# ----------------------------------------------------------------- 轮廓字
 class OutlineText(QWidget):
-    """描边大字（官网那种空心大标题），当装饰用。"""
-
     def __init__(self, text, color=st.INK, size=64, parent=None, align=Qt.AlignmentFlag.AlignRight):
         super().__init__(parent)
         self.text, self.color, self.size, self.align = text, QColor(color), size, align
@@ -270,31 +357,29 @@ class OutlineText(QWidget):
         p.end()
 
 
-# ----------------------------------------------------------------- 状态框（原对话气泡）
 class SpeechBubble(QWidget):
-    """白色 HUD 信息框：1px 黑边 + 左上角的括号式小标题。"""
+    """柔白圆角对话气泡：左上角绿色小胶囊标签。"""
 
-    def __init__(self, text="", parent=None, caption="INFO"):
+    def __init__(self, text="", parent=None, caption="小贴士"):
         super().__init__(parent)
         self.caption = caption
         v = QVBoxLayout(self)
-        v.setContentsMargins(0, 24, 0, 0)       # 顶上留出标题条的位置
+        v.setContentsMargins(14, 34, 14, 12)
         v.setSpacing(0)
         self.label = QLabel(text)
         self.label.setWordWrap(True)
-        self.label.setStyleSheet("color: #191919; font-size: 12px; background: transparent; padding: 0 12px 12px 12px;")
+        self.label.setStyleSheet(f"color: {st.INK.name()}; font-size: 12px; background: transparent; line-height: 1.4;")
         v.addWidget(self.label)
-        self.setMinimumHeight(80)
+        self.setMinimumHeight(88)
 
     def hasHeightForWidth(self):
         return True
 
     def heightForWidth(self, w):
-        # 顶上标题条 24 + 文字 + 文字自己的下 padding 12
-        return self.label.heightForWidth(max(10, w - 24)) + 24 + 12
+        return self.label.heightForWidth(max(10, w - 28)) + 46
 
     def sizeHint(self):
-        return QSize(220, self.heightForWidth(self.width() or 220))
+        return QSize(236, self.heightForWidth(self.width() or 236))
 
     def set_text(self, text):
         self.label.setText(text)
@@ -303,23 +388,25 @@ class SpeechBubble(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect()).adjusted(0.5, 10.5, -0.5, -0.5)
-        p.setBrush(st.CARD)
-        p.setPen(QPen(st.INK, 1))
-        p.drawRect(r)
-        p.setBrush(st.INK)
-        p.drawRect(QRectF(0.5, 0.5, 68, 20))
-        p.setFont(st.hud_font(10))
-        p.setPen(st.ACCENT)
-        p.drawText(QRect(0, 0, 68, 21), Qt.AlignmentFlag.AlignCenter, bracket(self.caption))
+        r = QRectF(0.5, 10.5, self.width() - 1, self.height() - 11)
+        p.setPen(QPen(QColor("#D6E9DD"), 1))
+        p.setBrush(QColor(255, 255, 255, 238))
+        p.drawRoundedRect(r, 13, 13)
+        f = st.font(11, True)
+        fm = QFontMetrics(f)
+        cw = fm.horizontalAdvance(self.caption) + 22
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(st.ACCENT)
+        p.drawRoundedRect(QRectF(12, 1, cw, 22), 11, 11)
+        p.setFont(f)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(QRectF(12, 1, cw, 22), Qt.AlignmentFlag.AlignCenter, self.caption)
         p.end()
 
 
-# ----------------------------------------------------------------- 吐司提示
 class Toast(QWidget):
-    """黑底黄条的小提示条。鼠标可穿透。
-    位置优先级：主窗口可见 → 主窗口底部居中；主窗口关掉（缩到托盘）→ 悬浮窗下方；
-    两者都不可见 → 鼠标所在屏幕底部居中。"""
+    """深鼠尾草绿圆角提示条，滑入时轻微淡入；位置优先级保持原规则。"""
+
     _inst = None
     _main = None
     _overlay = None
@@ -334,22 +421,28 @@ class Toast(QWidget):
         self.label = QLabel()
         self.label.setStyleSheet("color: #FFFFFF; font-size: 13px; font-weight: 600; background: transparent;")
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 8, 18, 8)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 10, 20, 10)
+        lay.setSpacing(9)
         lay.addWidget(self.ico)
         lay.addWidget(self.label)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(170)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
 
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(st.INK)
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 2, 2)
-        p.setBrush(st.ACCENT)
-        p.drawRect(QRectF(0, 6, 5, self.height() - 12))
+        p.setBrush(QColor(40, 76, 59, 242))
+        p.drawRoundedRect(r, 12, 12)
+        p.setBrush(st.ACCENT_2)
+        p.drawRoundedRect(QRectF(8, 11, 4, self.height() - 22), 2, 2)
         p.end()
 
     @classmethod
@@ -364,11 +457,12 @@ class Toast(QWidget):
         t._place(anchor)
         t.show()
         t.raise_()
+        t._fade.stop()
+        t._fade.start()
         t._timer.start(ms)
 
     @classmethod
     def set_context(cls, main_window=None, overlay=None):
-        """登记主窗口和悬浮窗，之后所有提示都按这个优先级决定位置。"""
         cls._main = main_window
         cls._overlay = overlay
 
@@ -381,7 +475,6 @@ class Toast(QWidget):
         main = type(self)._main
         overlay = type(self)._overlay or anchor
         if self._visible(main):
-            # 主窗口开着：提示贴在主窗口内容区底部居中
             g = main.frameGeometry()
             screen = QGuiApplication.screenAt(g.center()) or QGuiApplication.primaryScreen()
             avail = screen.availableGeometry()
@@ -391,7 +484,6 @@ class Toast(QWidget):
             self.move(x, y)
             return
         if self._visible(overlay):
-            # 主窗口关掉 / 缩到托盘了：才退到悬浮窗下方
             g = overlay.frameGeometry()
             screen = QGuiApplication.screenAt(g.center()) or QGuiApplication.primaryScreen()
             avail = screen.availableGeometry()
@@ -407,23 +499,29 @@ class Toast(QWidget):
         self.move(avail.center().x() - w // 2, avail.bottom() - h - 64)
 
 
-# ----------------------------------------------------------------- Logo
 def logo_pixmap(size=64) -> QPixmap:
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     k = size / 64
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0, st.ACCENT_2)
+    grad.setColorAt(1, st.CHARCOAL)
     path = QPainterPath()
-    path.addRoundedRect(QRectF(2 * k, 2 * k, 60 * k, 60 * k), 6 * k, 6 * k)
-    p.fillPath(path, st.INK)
-    p.setBrush(st.ACCENT)
+    path.addRoundedRect(QRectF(2 * k, 2 * k, 60 * k, 60 * k), 16 * k, 16 * k)
+    p.fillPath(path, grad)
     p.setPen(Qt.PenStyle.NoPen)
-    p.drawPolygon(QPolygonF([QPointF(40 * k, 2 * k), QPointF(62 * k, 2 * k), QPointF(62 * k, 24 * k)]))
-    f = st.font(int(40 * k), display=True)
+    p.setBrush(QColor(255, 255, 255, 170))
+    p.save()
+    p.translate(48 * k, 16 * k)
+    p.rotate(35)
+    p.drawEllipse(QRectF(-7 * k, -4 * k, 14 * k, 8 * k))
+    p.restore()
+    f = st.font(int(36 * k), True)
     p.setFont(f)
-    p.setPen(st.ACCENT)
-    p.drawText(QRectF(0, 3 * k, size, size), Qt.AlignmentFlag.AlignCenter, "肝")
+    p.setPen(QColor("#FFFFFF"))
+    p.drawText(QRectF(0, 4 * k, size, size - 4 * k), Qt.AlignmentFlag.AlignCenter, "肝")
     p.end()
     return pm
 
@@ -432,66 +530,178 @@ def logo_icon():
     return QIcon(logo_pixmap(64))
 
 
-# ----------------------------------------------------------------- 角色立绘
 class CharacterArt(QWidget):
-    """炭黑底 + 点阵 + 黄色斜切块 + 角色立绘 + HUD 小字。按设置里的角色画。"""
+    """柔和光晕 + 樱花/绿叶微粒 + 呼吸浮动立绘；点击时轻轻跳一下并发出 interacted 信号。"""
+
+    interacted = Signal()
 
     def __init__(self, ctrl, parent=None):
         super().__init__(parent)
         self.ctrl = ctrl
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("点我一下～")
         self._pm = QPixmap()
+        self._prev_pm = QPixmap()
         self._key = None
         self._caption = ""
+        self._fade = 1.0
+        self._hop = 0.0
+        self._motion_enabled = bool(ctrl.settings.get("motion_enabled", True))
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._on_tick)
+        self._fade_anim = QPropertyAnimation(self, b"fadeValue", self)
+        self._fade_anim.setDuration(230)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hop_anim = QPropertyAnimation(self, b"hopOffset", self)
+        self._hop_anim.setDuration(360)
+        self._hop_anim.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self._hop_anim.setKeyValueAt(0.0, 0.0)
+        self._hop_anim.setKeyValueAt(0.35, -10.0)
+        self._hop_anim.setKeyValueAt(1.0, 0.0)
+
+    def _get_fade(self):
+        return self._fade
+
+    def _set_fade(self, v):
+        self._fade = float(v)
+        self.update()
+
+    fadeValue = Property(float, _get_fade, _set_fade)
+
+    def _get_hop(self):
+        return self._hop
+
+    def _set_hop(self, v):
+        self._hop = float(v)
+        self.update()
+
+    hopOffset = Property(float, _get_hop, _set_hop)
+
+    def set_motion_enabled(self, enabled):
+        self._motion_enabled = bool(enabled)
+        if self._motion_enabled and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+        self.update()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._motion_enabled:
+            self._timer.start()
+
+    def hideEvent(self, e):
+        self._timer.stop()
+        super().hideEvent(e)
+
+    def _on_tick(self):
+        self.update()
 
     def set_character(self, key):
         if key == self._key:
             return
         self._key = key
-        self._pm = assets.character_pixmap(key, height=int(self.height() * 1.08) or 260)
+        target_h = max(200, (int((self.height() or 320) * 0.97) // 16) * 16)
+        new_pm = assets.character_pixmap(key, height=target_h)
+        if self._pm.isNull():
+            self._pm = new_pm
+            self._fade = 1.0
+        else:
+            self._prev_pm = self._pm
+            self._pm = new_pm
+            self._fade_anim.stop()
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
         entries = assets.characters()
         idx = next((i for i, (k, *_r) in enumerate(entries) if k == key), None)
         name = entries[idx][1] if idx is not None else "CUSTOM"
-        self._caption = (f"NO.{idx + 1:02d}" if idx is not None else "USER") + f"  {name}"
+        self._caption = name
         self.update()
 
-    def resizeEvent(self, _e):
+    def resizeEvent(self, e):
         if self._key is not None:
-            self._pm = assets.character_pixmap(self._key, height=max(1, int(self.height() * 1.08)))
-            self.update()
+            target_h = max(200, (int(self.height() * 0.97) // 16) * 16)
+            self._pm = assets.character_pixmap(self._key, height=target_h)
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            if self._motion_enabled:
+                self._hop_anim.stop()
+                self._hop_anim.start()
+            self.interacted.emit()
+        super().mouseReleaseEvent(e)
+
+    def _draw_petals(self, p, w, h, t, front):
+        for i in range(12):
+            if (i % 2 == 0) == front:
+                continue
+            speed = 0.028 + (i % 4) * 0.007
+            phase = (t * speed + i * 0.137) % 1.0
+            x = w * (0.08 + ((i * 0.23) % 0.86)) + math.sin(t * 0.9 + i) * 9
+            y = phase * (h + 24) - 12
+            size = 4.0 + (i % 3) * 1.3
+            p.save()
+            p.translate(x, y)
+            p.rotate((t * 24 + i * 47) % 360)
+            p.setPen(Qt.PenStyle.NoPen)
+            col = QColor(255, 255, 255, 135) if i % 3 == 0 else (
+                QColor(255, 205, 214, 105) if i % 3 == 1 else QColor(119, 197, 151, 95))
+            if front:
+                col.setAlpha(min(160, col.alpha() + 35))
+            p.setBrush(col)
+            p.drawEllipse(QRectF(-size, -size * 0.55, size * 2, size * 1.1))
+            p.restore()
 
     def paintEvent(self, _e):
         w, h = self.width(), self.height()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # 轮廓线：几条同心弧，像等高线
-        p.setPen(QPen(QColor(255, 255, 255, 38), 1.2))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for rx in (0.42, 0.58, 0.74):
-            path = QPainterPath()
-            path.addEllipse(QPointF(w * 0.12, h * 0.18), w * rx, w * rx * 0.75)
-            p.drawPath(path)
-        # 黄色斜切块
+        t = self._clock.elapsed() / 1000.0 if self._motion_enabled else 0.0
+
+        halo = QRadialGradient(QPointF(w * 0.5, h * 0.45), max(w, h) * 0.58)
+        halo.setColorAt(0, QColor(157, 222, 186, 105))
+        halo.setColorAt(0.65, QColor(196, 238, 213, 55))
+        halo.setColorAt(1, QColor(220, 246, 231, 0))
+        p.fillRect(self.rect(), halo)
+
+        cx, cy, rad = w * 0.5, h * 0.45, min(w * 0.41, h * 0.34)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(st.ACCENT)
-        p.drawPolygon(QPolygonF([QPointF(w * 0.22, h * 0.34), QPointF(w * 1.02, h * 0.24), QPointF(w * 1.02, h * 0.72), QPointF(w * 0.14, h * 0.66)]))
-        # 角色立绘：按高度铺满，水平居中裁切
+        p.setBrush(QColor(255, 255, 255, 150))
+        p.drawEllipse(QPointF(cx, cy), rad, rad)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(103, 178, 139, 55), 1.2))
+        p.drawEllipse(QPointF(cx, cy), rad + 9, rad + 9)
+
+        for i, (sx, sy, sr) in enumerate(((0.15, 0.2, 5), (0.86, 0.25, 6), (0.18, 0.64, 4), (0.85, 0.7, 4))):
+            twinkle = 0.75 + 0.25 * math.sin(t * 2 + i * 1.7) if self._motion_enabled else 1.0
+            r = sr * twinkle
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(110, 190, 145, 130))
+            p.drawPolygon(QPolygonF([QPointF(w * sx, h * sy - r), QPointF(w * sx + r * 0.35, h * sy - r * 0.35),
+                                     QPointF(w * sx + r, h * sy), QPointF(w * sx + r * 0.35, h * sy + r * 0.35),
+                                     QPointF(w * sx, h * sy + r), QPointF(w * sx - r * 0.35, h * sy + r * 0.35),
+                                     QPointF(w * sx - r, h * sy), QPointF(w * sx - r * 0.35, h * sy - r * 0.35)]))
+
+        if self._motion_enabled:
+            self._draw_petals(p, w, h, t, front=False)
+
+        float_y = math.sin(t * 2.0) * 2.8 if self._motion_enabled else 0.0
+        bottom = h - 4 + float_y + self._hop
+        if not self._prev_pm.isNull() and self._fade < 1.0:
+            p.setOpacity(1.0 - self._fade)
+            x = int((w - self._prev_pm.width()) / 2)
+            p.drawPixmap(x, int(bottom - self._prev_pm.height()), self._prev_pm)
         if not self._pm.isNull():
-            pw = self._pm.width()
-            ph = self._pm.height()
-            x = int((w - pw) / 2)
-            y = h - ph + 6
-            p.drawPixmap(x, y, self._pm)
-            # 底部渐变融进面板
-            grad = QLinearGradient(0, h * 0.72, 0, h)
-            c0, c1 = QColor(st.PANEL), QColor(st.PANEL)
-            c0.setAlpha(0)
-            grad.setColorAt(0, c0)
-            grad.setColorAt(1, c1)
-            p.fillRect(QRect(0, int(h * 0.72), w, h - int(h * 0.72)), grad)
-        # HUD 小字
-        p.setFont(st.hud_font(9))
-        p.setPen(QColor(255, 255, 255, 150))
-        p.drawText(QRect(10, 8, w - 20, 14), Qt.AlignmentFlag.AlignLeft, bracket(self._caption))
-        p.drawText(QRect(0, h - 20, w - 10, 14), Qt.AlignmentFlag.AlignRight, bracket("DAIGAN TOOLBOX"))
+            p.setOpacity(self._fade if not self._prev_pm.isNull() else 1.0)
+            x = int((w - self._pm.width()) / 2)
+            p.drawPixmap(x, int(bottom - self._pm.height()), self._pm)
+        p.setOpacity(1.0)
+
+        if self._motion_enabled:
+            self._draw_petals(p, w, h, t, front=True)
         p.end()

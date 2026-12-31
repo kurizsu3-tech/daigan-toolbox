@@ -49,6 +49,11 @@ def default_settings():
         "click_through": False,          # 悬浮窗鼠标穿透（只能用热键/托盘切回来）
         "show_art": True,                # 主窗口显示立绘侧栏
         "character": "",                 # 侧栏 / 悬浮窗头像用的角色：内置角色 key，或自定义图片路径；空 = 默认
+        "bg_preset": "meadow",           # 主窗口背景预设：meadow / mist / plain
+        "bg_image": "",                  # 自定义背景图片路径；非空时优先于 bg_preset
+        "bg_dim": 30,                    # 背景浅色遮罩百分比（0~60）
+        "bg_blur": 8,                    # 背景模糊半径（0~20）
+        "motion_enabled": True,          # 界面与立绘动效总开关
         "obs_enabled": True,
         "obs_host": "127.0.0.1",
         "obs_port": 4455,

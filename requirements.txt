@@ -4,5 +4,5 @@ websocket-client>=1.8
 pyinstaller>=6.16
 # 仅测试用（模拟 OBS 服务端）
 websockets>=13
-# 仅开发用（生成免费立绘素材）
+# 运行时背景缩放/柔化 + 开发素材处理
 Pillow>=10

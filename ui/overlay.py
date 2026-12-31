@@ -4,7 +4,7 @@ import datetime as dt
 from contextlib import contextmanager
 
 from PySide6.QtCore import QSize, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen)
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QPushButton, QStackedWidget, QToolButton, QVBoxLayout, QWidget, QSizePolicy)
 
@@ -16,7 +16,7 @@ from .dialogs import ItemDialog, TempTaskDialog, ask_label, ask_minutes
 from .plan_list import ROW_H, PlanList
 from .record_bar import RecordBar
 from .shell import exec_menu, set_overlay
-from .widgets import StripedProgress, Toast, chamfer_path, paint_dotgrid, paint_hazard
+from .widgets import StripedProgress, Toast
 
 WIDTH = 360
 MAX_ROWS = 8
@@ -45,8 +45,7 @@ def _flat(btn, icon_name=None):
 
 
 class DragHeader(QFrame):
-    """悬浮窗顶栏：炭黑底 + 点阵 + 底部斜纹警示条，按住空白处可拖动窗口。"""
-    CUT = 16
+    """悬浮窗顶栏：浅薄荷圆角顶栏，按住空白处可拖动窗口。"""
 
     def __init__(self, overlay):
         super().__init__()
@@ -54,7 +53,7 @@ class DragHeader(QFrame):
         self._start = None
         self.setFixedHeight(42)
         self.setLayout(QHBoxLayout(self))
-        self.layout().setContentsMargins(12, 2, 8, 8)
+        self.layout().setContentsMargins(12, 4, 10, 4)
         self.layout().setSpacing(6)
 
     def mousePressEvent(self, e):
@@ -76,13 +75,16 @@ class DragHeader(QFrame):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        path = chamfer_path(QRect(0, 0, w, h), self.CUT)
-        p.setClipPath(path)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(st.CHARCOAL)
-        p.drawRect(self.rect())
-        paint_dotgrid(p, QRect(0, 0, w, h - 6), QColor(255, 255, 255, 28), 12, 1.0)
-        paint_hazard(p, QRect(0, h - 6, w, 6), st.ACCENT, st.INK, 6)
+        r = QRectF(1, 1, w - 2, h - 2)
+        path = QPainterPath()
+        if self._overlay._collapsed:
+            path.addRoundedRect(r, 13, 13)
+        else:
+            path.addRoundedRect(QRectF(r.x(), r.y(), r.width(), r.height() + 14), 13, 13)
+        grad = QLinearGradient(0, 0, 0, h)
+        grad.setColorAt(0, QColor("#E5F3EB"))
+        grad.setColorAt(1, QColor("#F2FAF5"))
+        p.fillPath(path, grad)
         p.end()
 
 
@@ -96,7 +98,7 @@ class StepRow(QWidget):
         self.badge = QLabel(str(n))
         self.badge.setFixedSize(24, 24)
         self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.badge.setFont(st.font(12, True, display=True))
+        self.badge.setFont(st.font(12, True))
         self.icon = QLabel()
         self.icon.setPixmap(assets.pixmap(icon, 18))
         self.label = QLabel(label)
@@ -119,11 +121,11 @@ class StepRow(QWidget):
             active or (self.n in (STEP_FIRST, STEP_LAST)
                        and (done or (self.n == STEP_LAST and current == STEP_WORK))))
         if active:
-            self.badge.setStyleSheet(f"background: {st.ACCENT.name()}; color: {st.INK.name()}; border-radius: 2px;")
+            self.badge.setStyleSheet(f"background: {st.ACCENT.name()}; color: #FFFFFF; border: 1px solid transparent; border-radius: 12px;")
         elif done:
-            self.badge.setStyleSheet(f"background: {st.INK.name()}; color: #FFFFFF; border-radius: 2px;")
+            self.badge.setStyleSheet(f"background: {st.ACCENT_LT.name()}; color: {st.ACCENT_DK.name()}; border: 1px solid transparent; border-radius: 12px;")
         else:
-            self.badge.setStyleSheet(f"background: #FFFFFF; color: {st.INK.name()}; border: 1.5px solid {st.INK.name()}; border-radius: 2px;")
+            self.badge.setStyleSheet(f"background: #FFFFFF; color: {st.MUTED.name()}; border: 1px solid {st.LINE.name()}; border-radius: 12px;")
         self.badge.setText("✓" if done else str(self.n))
         color = st.INK.name() if active else (st.DIM.name() if done else st.MUTED.name())
         self.label.setStyleSheet(f"color: {color}; font-weight: {'700' if active else 'normal'}; font-size: {'14px' if active else '13px'};")
@@ -145,14 +147,14 @@ class TaskPage(QWidget):
         trow.setSpacing(10)
         self.icon_lab = QLabel()
         self.title = QLabel()
-        self.title.setFont(st.font(18, display=True))
+        self.title.setFont(st.font(16, True))
         self.title.setToolTip("右键可以修改这项任务的属性")
         col = QVBoxLayout()
         col.setSpacing(0)
         col.addWidget(self.title)
         self.sub = QLabel()
         self.sub.setObjectName("muted")
-        self.sub.setStyleSheet("color: #7B748C; font-size: 11px;")
+        self.sub.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         col.addWidget(self.sub)
         trow.addWidget(self.icon_lab)
         trow.addLayout(col, 1)
@@ -184,7 +186,7 @@ class TaskPage(QWidget):
         self.timer = QLabel("00:00")
         self.timer.setFont(st.hud_font(34))
         self.run_state = QLabel()
-        self.run_state.setStyleSheet("color: #7B748C; font-size: 11px;")
+        self.run_state.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         trow.addWidget(self.timer)
         trow.addWidget(self.run_state, 0, Qt.AlignmentFlag.AlignBottom)
         trow.addStretch(1)
@@ -192,7 +194,7 @@ class TaskPage(QWidget):
         self.progress = StripedProgress()
         w.addWidget(self.progress)
         self.progress_text = QLabel()
-        self.progress_text.setStyleSheet("color: #7B748C; font-size: 11px;")
+        self.progress_text.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         w.addWidget(self.progress_text)
         brow = QHBoxLayout()
         brow.setSpacing(6)
@@ -218,7 +220,7 @@ class TaskPage(QWidget):
 
         # ---- 截图列表 ----
         self.shots_label = QLabel("截图（双击打开，右键改标签 / 用途）")
-        self.shots_label.setStyleSheet("color: #7B748C; font-size: 11px;")
+        self.shots_label.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         v.addWidget(self.shots_label)
         self.shots = QListWidget()
         self.shots.setIconSize(QSize(18, 18))
@@ -483,7 +485,7 @@ class ListPage(QWidget):
         self.empty_icon = m
         m.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lab = QLabel("今天还没有任务。\n在总表里加日常客户，或点下面的按钮加临时任务。")
-        lab.setStyleSheet("color: #7B748C; font-size: 11px;")
+        lab.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ev.addWidget(m)
         ev.addWidget(lab)
@@ -492,7 +494,7 @@ class ListPage(QWidget):
         bottom = QHBoxLayout()
         bottom.setSpacing(6)
         self.footer = QLabel()
-        self.footer.setStyleSheet("color: #7B748C; font-size: 11px;")
+        self.footer.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         self.add_btn = _secondary(QPushButton("临时任务"), "plus")
         self.add_btn.clicked.connect(self.add_temp)
         bottom.addWidget(self.footer, 1)
@@ -567,11 +569,11 @@ class Overlay(QWidget):
         self.mascot = QLabel()
         self.mascot.setPixmap(assets.avatar(assets.current_character(ctrl.settings), 28))
         self.date_label = QLabel()
-        self.date_label.setFont(st.font(15, display=True))
-        self.date_label.setStyleSheet("color: #FFFFFF;")
+        self.date_label.setFont(st.font(14, True))
+        self.date_label.setStyleSheet(f"color: {st.INK.name()}; background: transparent;")
         self.count_label = QLabel("0/0")
-        self.count_label.setFont(st.hud_font(11))
-        self.count_label.setStyleSheet(f"background: {st.ACCENT.name()}; color: {st.INK.name()}; padding: 1px 7px;")
+        self.count_label.setFont(st.font(11, True))
+        self.count_label.setStyleSheet(f"background: {st.ACCENT.name()}; color: #FFFFFF; border-radius: 10px; padding: 2px 8px;")
         for lab in (self.mascot, self.date_label, self.count_label):
             lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         h.addWidget(self.mascot)
@@ -638,9 +640,10 @@ class Overlay(QWidget):
     def paintEvent(self, _e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = chamfer_path(QRect(0, 0, self.width(), self.height()), DragHeader.CUT)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 14, 14)
         p.fillPath(path, st.CARD)
-        p.setPen(QPen(st.INK, 1))
+        p.setPen(QPen(st.LINE, 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
         p.end()
@@ -795,7 +798,7 @@ class Overlay(QWidget):
         self.setFixedHeight(h)
 
     def update_record(self):
-        """内嵌录制条：就绪 = 白色；没连上 = 暗色；录制中 = 红色计时；暂停 = 深色红边。"""
+        """内嵌录制条：就绪 = 浅绿白底；没连上 = 浅灰绿；录制中 = 红色计时；暂停 = 深灰。"""
         obs = self.ctrl.obs
         if not obs:
             self.rec_bar.hide()

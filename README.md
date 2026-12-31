@@ -76,14 +76,13 @@ build.bat
 
 ## 视觉素材
 
-界面是原创的米白 / 黑炭 / 亮黄科幻工业风：米白底、黑炭面板、标志性亮黄块、直角 / 切角、斜纹警示条、`[ STATUS ]` 这种括号式小标签。小图标来自 [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji)（MIT），标题字体是[得意黑 Smiley Sans](https://github.com/atelier-anchor/smiley-sans)（SIL OFL）。内置立绘换成了 OpenGameArt 上的免费二次元立绘（CC0 / CC-BY 4.0）：
+界面采用清新绿色日系风：薄荷绿 / 鼠尾草绿主色、奶白磨砂圆角卡片、胶囊导航与线性图标，并配有轻量动效（页面淡入、导航滑块、进度平滑过渡、立绘呼吸浮动与粒子互动，可在「设置 → 外观」一键关闭）。顶部标签图标由代码绘制；部分按钮小图标来自 [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji)（MIT）。
 
-- **Codel** — LisadiKaprio，CC BY 4.0，https://opengameart.org/content/codel-visual-novel-sprite
-- **Kuudere** — LisadiKaprio，CC BY 4.0，https://opengameart.org/content/kuudere-visual-novel-sprite
-- **Hachi** — HachiStudio，CC BY 4.0，https://opengameart.org/content/anime-girl%EF%BC%9Ahachi
-- **Monster Girl** — HachiStudio，CC0 1.0，https://opengameart.org/content/monster-girl
+默认背景为 AI 生成的「晨光绿意」日系窗边光影场景，「设置 → 外观」可切换「薄荷薄雾」「奶白极简」预设，或选择自己的图片并调节浅色遮罩与模糊；背景文件会复制到数据目录 `backgrounds/` 下保存。
 
-立绘只做了裁剪透明边、统一缩放和头像裁切，没有改动原作内容。设置里可以换角色或用自己的图片。详见 [`assets/CREDITS.md`](assets/CREDITS.md)。
+右侧立绘默认且只内置 **青栀**：参考《明日方舟：终末地》现代制服与半厚涂插画风格的**绿色系女仆半身像**（淡鼠尾草绿短发、翠绿眼瞳、白衬衫配黑绿束带与扣件、女仆头饰与围裙，双手背在身后不露手指）。立绘由本机 ComfyUI 生成（`waiIllustriousSDXL_v170.safetensors`，896×1152，seed 88420，28 步，CFG 5.5，`euler_ancestral` / `normal`），经白底抠图、底部渐隐与透明边处理成 PNG，同时用作悬浮窗头像。其他旧内置角色已移除。
+
+「保留自定义图片」不受影响：在「设置 → 外观 → 角色立绘 → 自定义图片…」可选自己的透明底 PNG / WebP，立绘和悬浮窗头像同步切换；选回下拉框里的「青栀」即可恢复默认。侧栏右上角的小图标可直接跳到外观设置。详见 [`assets/CREDITS.md`](assets/CREDITS.md)。
 
 ## 截图文件
 
@@ -169,7 +168,7 @@ python scripts/preview_overlay.py                    # 不弹窗渲染悬浮窗�
 python scripts/preview_main.py                       # 不上屏渲染主窗口各页面
 python scripts/smoke_run.py                          # 真启动几秒：热键 / 真实截屏 / OBS 状态 / 置顶重申
 python scripts/load_demo.py                          # 生成演示数据样例（不动真实数据）
-python scripts/make_characters.py                    # 从 _raw_art/ 的免费立绘原图生成 assets/art/characters/
+python scripts/make_characters.py                    # 从 _raw_art/ 抠图生成唯一内置立绘（青栀）
 ```
 
 目录：`app/` 逻辑层（存储、日期规则、截图、OBS、热键、控制器），`ui/` 界面（悬浮窗、主窗口五个页面、对话框）。
@@ -177,4 +176,4 @@ python scripts/make_characters.py                    # 从 _raw_art/ 的免费�
 ## 开源协议
 
 - 代码：[MIT License](LICENSE)
-- 图标（Microsoft Fluent Emoji，MIT）、标题字体（得意黑 Smiley Sans，SIL OFL）和内置立绘（OpenGameArt，CC0 / CC-BY 4.0）的出处与协议见 [`assets/CREDITS.md`](assets/CREDITS.md)。
+- 图标（Microsoft Fluent Emoji，MIT）与字体（得意黑 Smiley Sans，SIL OFL）的协议，以及立绘、背景的生成与处理说明见 [`assets/CREDITS.md`](assets/CREDITS.md)。

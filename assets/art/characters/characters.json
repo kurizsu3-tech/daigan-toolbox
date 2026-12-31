@@ -1,86 +1,26 @@
 {
  "characters": [
   {
-   "key": "codel",
-   "name": "Codel",
-   "file": "codel.png",
+   "key": "qingzhi",
+   "name": "青栀",
+   "file": "qingzhi.png",
    "face": [
-    86,
-    45,
-    179,
-    179
-   ]
-  },
-  {
-   "key": "kuudere",
-   "name": "Kuudere",
-   "file": "kuudere.png",
-   "face": [
-    57,
-    65,
-    207,
-    207
-   ]
-  },
-  {
-   "key": "hachi",
-   "name": "Hachi",
-   "file": "hachi.png",
-   "face": [
-    184,
-    55,
-    133,
-    133
-   ]
-  },
-  {
-   "key": "monstergirl",
-   "name": "Monster Girl",
-   "file": "monstergirl.png",
-   "face": [
-    27,
-    155,
-    328,
-    328
+    71,
+    6,
+    455,
+    455
    ]
   }
  ],
  "credits": [
   {
-   "key": "codel",
-   "title": "Codel Visual Novel Sprite",
-   "author": "LisadiKaprio",
-   "license": "CC BY 4.0",
-   "license_url": "https://creativecommons.org/licenses/by/4.0/",
-   "source_url": "https://opengameart.org/content/codel-visual-novel-sprite",
-   "modifications": "裁剪透明边、统一缩放至 1000px 高；程序里再按 face 区域裁圆形头像。"
-  },
-  {
-   "key": "kuudere",
-   "title": "Kuudere Visual novel Sprite",
-   "author": "LisadiKaprio",
-   "license": "CC BY 4.0",
-   "license_url": "https://creativecommons.org/licenses/by/4.0/",
-   "source_url": "https://opengameart.org/content/kuudere-visual-novel-sprite",
-   "modifications": "裁剪透明边、统一缩放至 1000px 高；程序里再按 face 区域裁圆形头像。"
-  },
-  {
-   "key": "hachi",
-   "title": "Anime Girl：Hachi",
-   "author": "HachiStudio",
-   "license": "CC BY 4.0",
-   "license_url": "https://creativecommons.org/licenses/by/4.0/",
-   "source_url": "https://opengameart.org/content/anime-girl%EF%BC%9Ahachi",
-   "modifications": "裁剪透明边、统一缩放至 1000px 高；程序里再按 face 区域裁圆形头像。"
-  },
-  {
-   "key": "monstergirl",
-   "title": "Monster Girl",
-   "author": "HachiStudio",
-   "license": "CC0 1.0",
-   "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-   "source_url": "https://opengameart.org/content/monster-girl",
-   "modifications": "裁剪透明边、统一缩放至 1000px 高；程序里再按 face 区域裁圆形头像。"
+   "key": "qingzhi",
+   "title": "青栀（终末地画风参考 · 绿色女仆半身像）",
+   "author": "本机 ComfyUI 本地 AI 生成（waiIllustriousSDXL_v170.safetensors）",
+   "license": "本地模型生成素材（随项目内使用）",
+   "license_url": "",
+   "source_url": "local:ComfyUI",
+   "modifications": "896x1152 生成（seed=88420，28 步，CFG 5.5，euler_ancestral / normal），白底抠图、边缘平滑与底部渐隐，统一缩放至 1000px 高。"
   }
  ]
 }

@@ -11,7 +11,7 @@ def make_icon():
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     path = QPainterPath()
     path.addRoundedRect(QRectF(2, 2, 60, 60), 16, 16)
-    p.fillPath(path, QColor("#3b82f6"))
+    p.fillPath(path, QColor("#43A57D"))
     f = QFont("Microsoft YaHei UI")
     f.setPixelSize(38)
     f.setBold(True)

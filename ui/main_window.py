@@ -1,97 +1,161 @@
-"""主窗口：顶部 Logo + 直角标签页 + 切角白面板（页面区）+ 右侧炭黑立绘侧栏。"""
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QPushButton, QStackedWidget, QToolButton, QVBoxLayout,
-                               QWidget)
+"""主窗口：可替换背景层 + 胶囊顶栏导航 + 磨砂内容卡片 + 清新立绘侧栏。"""
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
+from PySide6.QtWidgets import (QGraphicsOpacityEffect, QHBoxLayout, QLabel, QMainWindow, QPushButton, QStackedWidget,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from app import scheduler as S
-from app import timefmt
 from app.constants import APP_NAME, APP_VERSION
 from . import assets, style as st
+from .background import BackgroundWidget
 from .settings_view import SettingsView
 from .views import CalendarView, CustomersView, PlanView, TasksView
-from .widgets import CharacterArt, ChamferPanel, OutlineText, RibbonTabs, SpeechBubble, StripedProgress, logo_pixmap
+from .widgets import ChamferPanel, CharacterArt, RibbonTabs, SpeechBubble, StripedProgress, logo_pixmap
 
 NAV = [("plan", "当日计划", "clipboard"), ("customers", "总表", "card_index"), ("calendar", "日历", "calendar"),
        ("tasks", "任务表", "scroll"), ("settings", "设置", "gear")]
 
+CHAT_LINES = [
+    "今天也辛苦啦，小栀为您加油！",
+    "累了就喝口茶吧，身体最重要～",
+    "我会一直在这里陪着您，一项项来吧！",
+    "任务马上就能清完啦，加油哦！",
+    "需要休息的时候，随时可以叫我～",
+]
+
 
 class SidePanel(ChamferPanel):
-    """炭黑面板：标题 + 角色立绘 + 状态框 + 三个数字 + 进度 + 开始下一项。"""
+    """通透立绘卡：立绘 + 对话气泡 + 三项统计 + 进度 + 开始下一项。"""
 
-    def __init__(self, ctrl):
-        super().__init__(dark=True, cut=16)
+    def __init__(self, ctrl, settings_provider=None):
+        super().__init__(dark=False, cut=16)
         self.ctrl = ctrl
-        self.setFixedWidth(248)
+        self._settings_provider = settings_provider
+        self._chat_seq = 0
+        self._chat_text = None
+        self._chat_idx = 0
+        self.setFixedWidth(272)
         v = QVBoxLayout(self)
-        v.setContentsMargins(14, 14, 30, 14)
+        v.setContentsMargins(16, 14, 16, 14)
         v.setSpacing(8)
+
         head = QHBoxLayout()
-        head.setSpacing(8)
+        head.setSpacing(6)
         title = QLabel("今日状态")
-        title.setFont(st.font(17, display=True))
-        title.setStyleSheet("color: #FFFFFF;")
-        hud = QLabel("[ STATUS ]")
-        hud.setFont(st.hud_font(10))
-        hud.setStyleSheet(f"color: {st.ACCENT.name()};")
+        title.setFont(st.font(16, True))
         head.addWidget(title)
         head.addStretch(1)
-        head.addWidget(hud)
+        self.style_btn = QToolButton()
+        self.style_btn.setFixedSize(30, 28)
+        self.style_btn.setToolTip("更换背景或立绘")
+        self.style_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        assets.set_btn_icon(self.style_btn, "framed_picture", 17)
+        head.addWidget(self.style_btn)
         v.addLayout(head)
+
         self.art = CharacterArt(ctrl)
-        self.art.setFixedHeight(250)
-        v.addWidget(self.art)
-        self.bubble = SpeechBubble("")
+        self.art.setMinimumHeight(210)
+        self.art.interacted.connect(self._on_art_click)
+        v.addWidget(self.art, 1)
+
+        self.bubble = SpeechBubble("", caption="小助手")
         v.addWidget(self.bubble)
-        # 三个小统计：白底数字 + 灰字说明
+
         self.chips = QHBoxLayout()
-        self.chips.setSpacing(6)
+        self.chips.setSpacing(7)
         self.chip_labels = []
         for _ in range(3):
             lab = QLabel("0")
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lab.setObjectName("chip")
+            lab.setMinimumHeight(32)
             self.chips.addWidget(lab, 1)
             self.chip_labels.append(lab)
         v.addLayout(self.chips)
+
         caps = QHBoxLayout()
-        caps.setSpacing(6)
+        caps.setSpacing(7)
         for text in ("待办", "进行中", "已完成"):
             c = QLabel(text)
             c.setAlignment(Qt.AlignmentFlag.AlignCenter)
             c.setObjectName("chipCap")
             caps.addWidget(c, 1)
         v.addLayout(caps)
+
         self.progress = StripedProgress()
         v.addWidget(self.progress)
         self.progress_cap = QLabel()
-        self.progress_cap.setObjectName("onDarkMuted")
+        self.progress_cap.setObjectName("muted")
         v.addWidget(self.progress_cap)
+
         self.next_btn = QPushButton("开始下一项")
-        self.next_btn.setProperty("yellow", True)
-        assets.set_btn_icon(self.next_btn, "play_button", 18)
+        self.next_btn.setProperty("accent", True)
+        assets.set_btn_icon(self.next_btn, "ui/play_white", 16)
         self.next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.next_btn.setMinimumHeight(36)
         self.next_btn.clicked.connect(self.start_next)
         v.addWidget(self.next_btn)
+
         self.tip = QLabel()
         self.tip.setWordWrap(True)
         self.tip.setObjectName("tip")
         v.addWidget(self.tip)
-        v.addStretch(1)
-        # 底部装饰：空心大号日期数字
-        self.day_text = OutlineText("", color=QColor(255, 255, 255, 70), size=58)
-        self.day_text.setFixedHeight(56)
-        v.addWidget(self.day_text)
+
         ctrl.changed.connect(self.refresh)
         ctrl.overlay_changed.connect(self.refresh)
         if ctrl.obs:
             ctrl.obs.stateChanged.connect(lambda _s: self.refresh())
         self.refresh()
 
-    def refresh(self):
+    def _settings(self):
+        return self._settings_provider() if self._settings_provider else self.ctrl.settings
+
+    def _status_text(self):
         ctrl = self.ctrl
-        self.art.set_character(assets.current_character(ctrl.settings))
-        self.day_text.set_text(f"{ctrl.today():%d}")
+        plan = ctrl.plan()
+        items = plan["items"]
+        n = len(items)
+        done = sum(1 for it in items if it["status"] == "done")
+        if n == 0:
+            text = "今天还没有任务。\n去「总表」加客户，或者加个临时任务。"
+        elif done == n:
+            text = "今天的任务全部完成啦！\n记得把合并图发给老板～"
+        else:
+            left = sum(it.get("est_minutes") or 0 for it in items if it["status"] in ("todo", "inprogress"))
+            eta = ctrl.eta()
+            text = f"今天完成 {done}/{n}，还剩 {n - done} 项"
+            if eta and left:
+                text += f"\n预计 {max(eta.values()):%H:%M} 左右全部完成。"
+            else:
+                text += "。"
+            if ctrl.obs and ctrl.settings.get("obs_enabled") and ctrl.obs.state in ("connecting", "off"):
+                text += "\nOBS 未连接，录屏暂不可用。"
+        return text
+
+    def _on_art_click(self):
+        self._chat_text = CHAT_LINES[self._chat_idx % len(CHAT_LINES)]
+        self._chat_idx += 1
+        self._chat_seq += 1
+        seq = self._chat_seq
+        self.bubble.set_text(self._chat_text)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(3400, lambda s=seq: self._end_chat(s))
+
+    def _end_chat(self, seq):
+        if seq != self._chat_seq:
+            return
+        self._chat_text = None
+        self.bubble.set_text(self._status_text())
+
+    def refresh(self, *_args):
+        ctrl = self.ctrl
+        s = self._settings()
+        key = assets.current_character(s)
+        self.art.set_motion_enabled(bool(s.get("motion_enabled", True)))
+        self.art.set_character(key)
+        name = next((n for k, n, *_ in assets.characters() if k == key), "小助手")
+        self.bubble.caption = name[:8] or "小助手"
+        self.bubble.update()
+
         plan = ctrl.plan()
         items = plan["items"]
         n = len(items)
@@ -101,30 +165,20 @@ class SidePanel(ChamferPanel):
         self.chip_labels[0].setText(str(todo))
         self.chip_labels[1].setText(str(inprog))
         self.chip_labels[2].setText(str(done))
-        if n == 0:
-            text = "今天还没有任务。\n去「总表」加客户，或者加个临时任务。"
-        elif done == n:
-            text = "今天的任务全部完成。\n记得把合并图发给老板。"
-        else:
-            left = sum(it.get("est_minutes") or 0 for it in items if it["status"] in ("todo", "inprogress"))
-            eta = ctrl.eta()
-            text = f"今天 {done}/{n}，还有 {n - done} 项"
-            if eta and left:
-                text += f"，按预计用时 {max(eta.values()):%H:%M} 左右全部完成。"
-            else:
-                text += "。"
-            if ctrl.obs and ctrl.settings["obs_enabled"] and ctrl.obs.state in ("connecting", "off"):
-                text += "\nOBS 还没连上，录屏暂时用不了。"
-        self.bubble.set_text(text)
+        self.progress.set_motion_enabled(bool(s.get("motion_enabled", True)))
         self.progress.set_value(done / n if n else 0)
-        self.progress_cap.setText(f"今日完成 {done}/{n}" if n else "今天还没有任务")
+        self.progress_cap.setText(f"今日完成 {done}/{n}（{round(done * 100 / n) if n else 0}%）" if n else "今天还没有任务")
         self.next_btn.setEnabled(any(it["status"] == "todo" for it in items))
-        exp = S.expiring_customers(ctrl.data["customers"], ctrl.today(), ctrl.settings["remind_expire_days"])
+        if self._chat_text is None:
+            self.bubble.set_text(self._status_text())
+        exp = S.expiring_customers(ctrl.data["customers"], ctrl.today(), s["remind_expire_days"])
         if exp:
             self.tip.setText("到期提醒：" + "、".join(
-                f"{c['name']}（{c['game']}）" + (f"还有 {d} 天" if d >= 0 else f"已过期 {-d} 天") for c, d in exp[:3]))
+                f"{c['name']}（{c['game']}）" + (f" {d}天" if d >= 0 else f" 过期{-d}天") for c, d in exp[:2]))
+            self.tip.setVisible(True)
         else:
-            self.tip.setText("")
+            self.tip.clear()
+            self.tip.setVisible(False)
 
     def start_next(self):
         plan = self.ctrl.plan()
@@ -138,57 +192,63 @@ class MainWindow(QMainWindow):
     def __init__(self, ctrl, hotkeys, obs):
         super().__init__()
         self.ctrl = ctrl
+        self._appearance_overrides = {}
+        self._page_anims = []
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
-        self.resize(1240, 780)
-        self.setMinimumSize(1000, 620)
-        root = QWidget(objectName="root")
-        self.setCentralWidget(root)
-        v = QVBoxLayout(root)
-        v.setContentsMargins(14, 10, 14, 14)
-        v.setSpacing(10)
+        self.resize(1280, 800)
+        self.setMinimumSize(1060, 680)
+        self.root = BackgroundWidget(self._effective_settings())
+        self.setCentralWidget(self.root)
+        v = QVBoxLayout(self.root)
+        v.setContentsMargins(18, 14, 18, 16)
+        v.setSpacing(12)
 
-        top = QWidget()
+        top = QWidget(objectName="transparentContainer")
         th = QHBoxLayout(top)
-        th.setContentsMargins(0, 0, 0, 0)
-        th.setSpacing(12)
+        th.setContentsMargins(2, 0, 2, 0)
+        th.setSpacing(10)
         logo = QLabel()
-        logo.setPixmap(logo_pixmap(38))
+        logo.setPixmap(logo_pixmap(36))
+        logo.setFixedSize(36, 36)
         title = QLabel("代肝工具箱")
-        title.setFont(st.font(22, display=True))
-        hud = QLabel(f"[ DAIGAN TOOLBOX · v{APP_VERSION} ]")
-        hud.setFont(st.hud_font(10))
-        hud.setStyleSheet(f"color: {st.MUTED.name()};")
+        title.setFont(st.font(19, True))
+        hud = QLabel(f"DAIGAN TOOLBOX · v{APP_VERSION}")
+        hud.setFont(st.font(10))
+        hud.setStyleSheet(f"color: {st.MUTED.name()}; letter-spacing: 1px;")
         self.tabs = RibbonTabs(NAV)
         self.tabs.changed.connect(self.show_page)
         th.addWidget(logo)
         tcol = QVBoxLayout()
-        tcol.setSpacing(0)
+        tcol.setSpacing(1)
         tcol.addWidget(title)
         tcol.addWidget(hud)
         th.addLayout(tcol)
-        th.addSpacing(10)
+        th.addSpacing(16)
         th.addWidget(self.tabs)
         th.addStretch(1)
+
         self.overlay_btn = QToolButton()
         self.overlay_btn.setText("悬浮窗")
         self.overlay_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.overlay_btn.setCheckable(True)
-        assets.set_btn_icon(self.overlay_btn, "desktop_computer", 18)
+        self.overlay_btn.setFixedHeight(34)
+        assets.set_btn_icon(self.overlay_btn, "desktop_computer", 17)
         self.overlay_btn.setToolTip("显示 / 隐藏悬浮窗")
         self.overlay_btn.clicked.connect(self.toggle_overlay)
         self.through_btn = QToolButton()
-        self.through_btn.setText("鼠标穿透")
+        self.through_btn.setText("穿透")
         self.through_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.through_btn.setCheckable(True)
-        assets.set_btn_icon(self.through_btn, "computer_mouse", 18)
-        self.through_btn.setToolTip("打开后点不到悬浮窗，鼠标直接点到游戏；再点一次关闭")
+        self.through_btn.setFixedHeight(34)
+        assets.set_btn_icon(self.through_btn, "computer_mouse", 17)
+        self.through_btn.setToolTip("鼠标穿透：打开后点不到悬浮窗，鼠标直接点到游戏；再点一次关闭")
         self.through_btn.clicked.connect(self.toggle_through)
         th.addWidget(self.overlay_btn)
         th.addWidget(self.through_btn)
         v.addWidget(top)
 
         body = QHBoxLayout()
-        body.setSpacing(12)
+        body.setSpacing(14)
         self.stack = QStackedWidget()
         self.plan_view = PlanView(ctrl)
         self.customers_view = CustomersView(ctrl)
@@ -197,12 +257,14 @@ class MainWindow(QMainWindow):
         self.settings_view = SettingsView(ctrl, hotkeys, obs)
         for w in (self.plan_view, self.customers_view, self.calendar_view, self.tasks_view, self.settings_view):
             self.stack.addWidget(w)
-        card = ChamferPanel(dark=False, cut=18)
+        card = ChamferPanel(dark=False, cut=16)
+        card.setObjectName("mainCard")
         cl = QVBoxLayout(card)
-        cl.setContentsMargins(14, 14, 34, 14)
+        cl.setContentsMargins(20, 16, 20, 16)
         cl.addWidget(self.stack)
         body.addWidget(card, 1)
-        self.side = SidePanel(ctrl)
+        self.side = SidePanel(ctrl, settings_provider=self._effective_settings)
+        self.side.style_btn.clicked.connect(self.open_appearance_settings)
         body.addWidget(self.side)
         v.addLayout(body, 1)
 
@@ -213,20 +275,65 @@ class MainWindow(QMainWindow):
         self.apply_settings()
         self.show_page("plan")
 
+    def _effective_settings(self):
+        s = self.ctrl.settings.copy()
+        s.update(self._appearance_overrides)
+        return s
+
+    def preview_appearance(self, values):
+        self._appearance_overrides.update(values or {})
+        self.apply_settings()
+
+    def clear_appearance_preview(self):
+        self._appearance_overrides.clear()
+        self.apply_settings()
+
+    def open_appearance_settings(self):
+        self.show_page("settings")
+        self.settings_view.select_tab("appearance")
+
     def set_overlay(self, overlay):
         self.overlay = overlay
         overlay.clickthroughChanged.connect(lambda on: self.through_btn.setChecked(on))
         self.overlay_btn.setChecked(overlay.isVisible())
 
-    def apply_settings(self):
-        self.side.setVisible(bool(self.ctrl.settings.get("show_art", True)))
+    def apply_settings(self, *_args):
+        s = self._effective_settings()
+        self.root.set_settings(s)
+        self.tabs.set_motion_enabled(bool(s.get("motion_enabled", True)))
+        self.side.setVisible(bool(s.get("show_art", True)))
         self.side.refresh()
 
     def show_page(self, key):
-        self.stack.setCurrentIndex([k for k, _t, _i in NAV].index(key))
-        self.tabs.set_current(key, emit=False)
+        idx = [k for k, _t, _i in NAV].index(key)
+        changed = self.stack.currentIndex() != idx
+        self.stack.setCurrentIndex(idx)
+        self.tabs.set_current(key, emit=False, instant=self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen))
         self.tabs.update()
         self.refresh()
+        w = self.stack.widget(idx)
+        s = self._effective_settings()
+        if (changed and s.get("motion_enabled", True) and self.isVisible()
+                and not self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)):
+            effect = QGraphicsOpacityEffect(w)
+            effect.setOpacity(0.0)
+            w.setGraphicsEffect(effect)
+            anim = QPropertyAnimation(effect, b"opacity", self)
+            anim.setDuration(190)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._page_anims.append(anim)
+
+            def cleanup(w=w, effect=effect, anim=anim):
+                if w.graphicsEffect() is effect:
+                    w.setGraphicsEffect(None)
+                if anim in self._page_anims:
+                    self._page_anims.remove(anim)
+                anim.deleteLater()
+
+            anim.finished.connect(cleanup)
+            anim.start()
 
     def open_plan(self, d):
         self.plan_view.set_date(d)

@@ -11,11 +11,11 @@ from PySide6.QtCore import QBuffer, QIODevice, QRectF, Qt  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from app.tray import make_icon  # noqa: E402
+from ui.widgets import logo_pixmap  # noqa: E402
 
 
 def png_bytes(size):
-    pm = make_icon().pixmap(size, size)
+    pm = logo_pixmap(size)
     buf = QBuffer()
     buf.open(QIODevice.OpenModeFlag.WriteOnly)
     pm.save(buf, "PNG")

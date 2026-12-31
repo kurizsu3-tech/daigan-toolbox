@@ -124,7 +124,7 @@ ICON_CHOICES = [
 ART_DIR = os.path.join(asset_dir(), "art")
 CHARACTER_DIR = os.path.join(ART_DIR, "characters")
 CHARACTER_INDEX = os.path.join(CHARACTER_DIR, "characters.json")
-DEFAULT_CHARACTER = "codel"      # 默认立绘：Codel（OpenGameArt 免费素材）
+DEFAULT_CHARACTER = "qingzhi"    # 默认立绘：青栀（本地 AI 生成的绿色女仆半身像）
 
 
 def characters():

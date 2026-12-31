@@ -505,19 +505,103 @@ class TestCollapseAndRecordBar(unittest.TestCase):
             app.processEvents()
 
 
-class TestFreeArtAssets(unittest.TestCase):
-    def test_characters_exist_and_old_builtin_keys_fall_back(self):
+class TestAppearanceSettings(unittest.TestCase):
+    def test_new_defaults_and_store_merge(self):
+        from app.constants import default_settings
+        s = default_settings()
+        self.assertEqual(s["bg_preset"], "meadow")
+        self.assertEqual(s["bg_image"], "")
+        self.assertEqual(s["bg_dim"], 30)
+        self.assertEqual(s["bg_blur"], 8)
+        self.assertTrue(s["motion_enabled"])
+        store = temp_store()
+        store.set_settings({"bg_preset": "mist", "motion_enabled": False})
+        merged = store.settings
+        self.assertEqual(merged["bg_preset"], "mist")
+        self.assertFalse(merged["motion_enabled"])
+        self.assertEqual(merged["obs_port"], 4455)
+
+    def test_background_widget_presets_and_custom_image(self):
+        from PySide6.QtGui import QColor, QPixmap
+        from ui.background import BackgroundWidget
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        pm = QPixmap(120, 80)
+        pm.fill(QColor("#88CCAA"))
+        pm.save(path, "PNG")
+        w = BackgroundWidget()
+        w.resize(220, 160)
+        try:
+            for s in ({"bg_preset": "plain"}, {"bg_preset": "mist"}, {"bg_preset": "meadow"},
+                      {"bg_image": path, "bg_blur": 3, "bg_dim": 20}, {"bg_image": path + ".missing"}):
+                w.set_settings(s)
+                self.assertFalse(w.grab().isNull())
+        finally:
+            w.close()
+            os.remove(path)
+
+    def test_main_window_appearance_preview_does_not_write_disk(self):
+        from PySide6.QtCore import Qt
+        from ui.main_window import MainWindow
+        store = temp_store()
+        ctrl = Controller(store, ObsClient())
+        ctrl.boot()
+        win = MainWindow(ctrl, None, None)
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        win.show()
+        try:
+            win.preview_appearance({"bg_preset": "plain", "motion_enabled": False,
+                                    "character": "qingzhi", "show_art": False})
+            self.assertTrue(win.side.isHidden())
+            self.assertEqual(win.root._settings["bg_preset"], "plain")
+            reloaded = Store(store.path).settings
+            self.assertEqual(reloaded["bg_preset"], "meadow")
+            self.assertTrue(reloaded["motion_enabled"])
+            win.preview_appearance({"show_art": True})
+            self.assertFalse(win.side.isHidden())
+            win.settings_view.select_tab("general")
+            self.assertEqual(win.settings_view.settings_tabs.currentIndex(), 3)
+            win.settings_view.select_tab("appearance")
+            self.assertEqual(win.settings_view.settings_tabs.currentIndex(), 0)
+            win.clear_appearance_preview()
+            self.assertEqual(win.root._settings["bg_preset"], "meadow")
+        finally:
+            win.close()
+        self.assertEqual(store.reload().get("settings", {}), {})
+
+
+class TestBuiltinCharacterAsset(unittest.TestCase):
+    def test_only_qingzhi_builtin_and_removed_keys_fall_back(self):
+        from PIL import Image
         from ui import assets
-        keys = [k for k, *_ in assets.characters()]
-        self.assertTrue(keys)
-        self.assertIn(assets.DEFAULT_CHARACTER, keys)
-        self.assertNotIn("perlica", keys)                                # 旧的内置角色已删除
-        for key, name, file, face in assets.characters():
-            self.assertTrue(os.path.isfile(assets.character_path(key)), key)
-            self.assertEqual(len(face), 4)
-        self.assertEqual(assets.current_character({"character": "perlica"}), assets.DEFAULT_CHARACTER)
-        self.assertEqual(assets.current_character({"character": ""}), assets.DEFAULT_CHARACTER)
-        self.assertEqual(assets.current_character({"character": "codel"}), "codel")
+        self.assertEqual(assets.DEFAULT_CHARACTER, "qingzhi")
+        self.assertEqual([k for k, *_ in assets.characters()], ["qingzhi"])
+        key, _name, _file, face = assets.characters()[0]
+        self.assertEqual(len(face), 4)
+        im = Image.open(assets.character_path(key))
+        x, y, w, h = face
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+        self.assertEqual(w, h)
+        self.assertLessEqual(x + w, im.width)
+        self.assertLessEqual(y + h, im.height)
+        for old in ("momo", "codel", "kuudere", "hachi", "monstergirl", "perlica", ""):
+            self.assertEqual(assets.current_character({"character": old}), assets.DEFAULT_CHARACTER)
+
+    def test_custom_character_image_still_supported(self):
+        from PIL import Image
+        from ui import assets
+        fd, path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        Image.new("RGBA", (200, 400), (90, 170, 125, 255)).save(path)
+        try:
+            self.assertEqual(assets.current_character({"character": path}), path)
+            self.assertEqual(assets.character_path(path), path)
+            self.assertFalse(assets.character_pixmap(path).isNull())
+            self.assertFalse(assets.avatar(path, 32).isNull())
+        finally:
+            os.remove(path)
+        self.assertEqual(assets.current_character({"character": path}), assets.DEFAULT_CHARACTER)
 
 
 if __name__ == "__main__":

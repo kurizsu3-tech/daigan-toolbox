@@ -27,30 +27,30 @@ def box_rect(row_rect):
 
 
 def draw_status_box(p, rect, status, current=False, hover=False):
-    """右侧的完成框（直角小方块）：空框 = 待办，黄底黑✓ = 完成，灰底– = 跳过，黑底▶ = 进行中（当前的黄底），红框× = 中断。"""
+    """右侧圆角勾选框：浅绿边 = 待办，绿底白勾 = 完成，灰底横线 = 跳过，绿/深色三角 = 进行中。"""
     x, y, size = rect.x(), rect.y(), rect.width()
     r = QRectF(x, y, size, size)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     white = QColor("#FFFFFF")
-    fill, glyph, glyph_color, border = st.CARD, None, white, st.INK
+    fill, glyph, glyph_color, border = st.CARD, None, white, QColor("#8FB5A1")
     if status == "done":
-        fill, glyph, glyph_color, border = st.ACCENT, "check", st.INK, st.INK
+        fill, glyph, glyph_color, border = st.ACCENT, "check", white, st.ACCENT
     elif status == "skip":
-        fill, glyph, border = st.DIM, "dash", st.DIM
+        fill, glyph, glyph_color, border = st.DIM, "dash", white, st.DIM
     elif status == "inprogress":
-        fill, glyph = (st.ACCENT if current else st.INK), "play"
-        glyph_color, border = (st.INK if current else white), fill
+        fill = st.ACCENT if current else st.ACCENT_DK
+        glyph, glyph_color, border = "play", white, fill
     elif status == "aborted":
-        fill, glyph, glyph_color, border = st.CARD, "cross", st.RED, st.RED
-    p.setPen(QPen(border, 1.5) if status in ("todo", "aborted") else Qt.PenStyle.NoPen)
+        fill, glyph, glyph_color, border = QColor("#FFF6F6"), "cross", st.RED, st.RED
+    p.setPen(QPen(border, 1.4) if status in ("todo", "aborted") else Qt.PenStyle.NoPen)
     p.setBrush(fill)
-    p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
     if glyph == "check":
-        p.setPen(QPen(glyph_color, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setPen(QPen(glyph_color, 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.drawLine(QPointF(x + size * 0.26, y + size * 0.52), QPointF(x + size * 0.44, y + size * 0.7))
         p.drawLine(QPointF(x + size * 0.44, y + size * 0.7), QPointF(x + size * 0.76, y + size * 0.3))
     elif glyph == "dash":
-        p.setPen(QPen(glyph_color, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(glyph_color, 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(x + size * 0.28, y + size / 2), QPointF(x + size * 0.72, y + size / 2))
     elif glyph == "play":
         p.setPen(Qt.PenStyle.NoPen)
@@ -58,13 +58,13 @@ def draw_status_box(p, rect, status, current=False, hover=False):
         p.drawPolygon(QPolygonF([QPointF(x + size * 0.38, y + size * 0.27), QPointF(x + size * 0.72, y + size / 2),
                                  QPointF(x + size * 0.38, y + size * 0.73)]))
     elif glyph == "cross":
-        p.setPen(QPen(glyph_color, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(glyph_color, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(x + size * 0.32, y + size * 0.32), QPointF(x + size * 0.68, y + size * 0.68))
         p.drawLine(QPointF(x + size * 0.68, y + size * 0.32), QPointF(x + size * 0.32, y + size * 0.68))
     if hover:
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(st.ORANGE, 1.5))
-        p.drawRect(r.adjusted(-3.5, -3.5, 3.5, 3.5))
+        p.setPen(QPen(st.ACCENT, 1.3))
+        p.drawRoundedRect(r.adjusted(-3.0, -3.0, 3.0, 3.0), 8, 8)
         p.setPen(Qt.PenStyle.NoPen)
 
 
@@ -90,30 +90,30 @@ class PlanDelegate(QStyledItemDelegate):
         it = index.data(Qt.ItemDataRole.UserRole)
         if not it:
             return
-        r = option.rect.adjusted(6, 3, -6, -3)
+        r = option.rect.adjusted(5, 4, -5, -4)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = index.row() == self.hover_row
         current = status_is_current(self.ctrl, it["id"])
         status = it["status"]
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(r), 2, 2)
-        painter.setPen(QPen(st.INK if (selected or current) else st.LINE_DK, 1.4 if selected else 1))
-        painter.setBrush(st.ACCENT_BG if selected else st.CARD)
+        path.addRoundedRect(QRectF(r), 11, 11)
+        border = st.ACCENT if current else (QColor("#9AD1B5") if selected else (QColor("#B8DDC9") if hovered else QColor("#E4EFE8")))
+        painter.setPen(QPen(border, 1.2))
+        painter.setBrush(st.ACCENT_BG if (selected or current) else (QColor("#F8FCFA") if hovered else QColor(255, 255, 255, 246)))
         painter.drawPath(path)
 
-        # 左侧拖动把手
         painter.setBrush(st.DIM)
         painter.setPen(Qt.PenStyle.NoPen)
-        for dy in (-7, 0, 7):
-            painter.drawEllipse(QPointF(r.x() + 9, r.center().y() + dy), 2, 2)
+        for dy in (-6, 0, 6):
+            painter.drawEllipse(QPointF(r.x() + 10, r.center().y() + dy), 1.5, 1.5)
 
-        # 图标圆（白边圆头像那种）：临时任务固定图标 + 浅橙底，日常按内容 + 浅灰底；都可以自定义
-        cx, cy = r.x() + 30, r.center().y()
+        cx, cy = r.x() + 31, r.center().y()
         temp = it["type"] == "temp"
         painter.setBrush(st.TEMP_ICON_BG if temp else st.ICON_BG)
-        painter.drawEllipse(QPointF(cx, cy), 15, 15)
+        painter.drawEllipse(QPointF(cx, cy), 16, 16)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(st.INK, 1.5))
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.4))
         painter.drawEllipse(QPointF(cx, cy), 15.5, 15.5)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPixmap(QRect(cx - 11, cy - 11, 22, 22), assets.pixmap(assets.icon_for_item(it), 22))
@@ -128,7 +128,7 @@ class PlanDelegate(QStyledItemDelegate):
         if right_text:
             painter.setFont(small)
             right_w = painter.fontMetrics().horizontalAdvance(right_text)
-            painter.setPen(st.ORANGE if current else st.MUTED)
+            painter.setPen(st.ACCENT_DK if current else st.MUTED)
             painter.drawText(QRect(right - right_w, r.y() + 29, right_w, 20),
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, right_text)
         x = cx + 22
