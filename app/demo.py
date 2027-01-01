@@ -19,23 +19,30 @@ from .models import new_customer, new_plan_item, new_schedule, new_task, now_iso
 BACKUP_DIRNAME = "backups"
 BACKUP_NAME = "before-demo.json"
 MARKER_SUFFIX = ".demo_state.json"
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _FONT_FAMILY = None
 
 
 def _demo_font_family():
-    """用自带的得意黑字体画演示图（不依赖系统字体，离屏 / 打包后也能画出中文）。"""
+    """显式注册 Windows 自带微软雅黑，用于演示截图与合并图的正常中文排版。"""
     global _FONT_FAMILY
     if _FONT_FAMILY:
         return _FONT_FAMILY
-    path = os.path.join(_ROOT, "assets", "fonts", "SmileySans-Oblique.ttf")
-    if os.path.isfile(path):
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    for name in ("msyh.ttc", "msyh.ttf", "Deng.ttf", "simhei.ttf"):
+        path = os.path.join(windir, "Fonts", name)
+        if not os.path.isfile(path):
+            continue
         fid = QFontDatabase.addApplicationFont(path)
         fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
-        if fams:
+        for preferred in ("Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "SimHei"):
+            if preferred in fams:
+                _FONT_FAMILY = preferred
+                break
+        if not _FONT_FAMILY and fams:
             _FONT_FAMILY = fams[0]
-    if not _FONT_FAMILY:
-        _FONT_FAMILY = "Microsoft YaHei UI"
+        if _FONT_FAMILY:
+            return _FONT_FAMILY
+    _FONT_FAMILY = "Microsoft YaHei UI"
     return _FONT_FAMILY
 
 

@@ -1,4 +1,4 @@
-"""资源：图标（Fluent Emoji 3D PNG）、展示字体（得意黑）、按任务内容选图标、角色立绘。"""
+"""资源：图标（Fluent Emoji 3D PNG）、界面字体、按任务内容选图标、角色立绘。"""
 import json
 import os
 import sys
@@ -18,21 +18,42 @@ def asset_dir():
 
 ICON_DIR = os.path.join(asset_dir(), "icons")
 UI_ICON_DIR = os.path.join(ICON_DIR, "ui")
-FONT_FILE = os.path.join(asset_dir(), "fonts", "SmileySans-Oblique.ttf")
-
-DISPLAY_FAMILY = "Microsoft YaHei UI"      # 字体加载成功后换成得意黑
+UI_FONT_FAMILY = "Microsoft YaHei UI"
+DISPLAY_FAMILY = UI_FONT_FAMILY
+_ui_font_loaded = False
 _pm_cache = {}
 _icon_cache = {}
 
 
 def load_fonts():
-    global DISPLAY_FAMILY
-    if os.path.exists(FONT_FILE):
-        fid = QFontDatabase.addApplicationFont(FONT_FILE)
-        fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+    """显式注册 Windows 自带微软雅黑，避免 Qt 字体后端只匹配到斜体展示字体。"""
+    global UI_FONT_FAMILY, DISPLAY_FAMILY, _ui_font_loaded
+    if _ui_font_loaded:
+        return UI_FONT_FAMILY
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    candidates = [os.path.join(windir, "Fonts", name) for name in ("msyh.ttc", "msyh.ttf", "Deng.ttf", "simhei.ttf")]
+    path = next((p for p in candidates if os.path.isfile(p)), None)
+    fams = []
+    if path:
+        fid = QFontDatabase.addApplicationFont(path)
+        if fid >= 0:
+            fams = QFontDatabase.applicationFontFamilies(fid)
+    for name in ("Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "SimHei"):
+        if name in fams:
+            UI_FONT_FAMILY = name
+            break
+    else:
         if fams:
-            DISPLAY_FAMILY = fams[0]
-    return DISPLAY_FAMILY
+            UI_FONT_FAMILY = fams[0]
+    DISPLAY_FAMILY = UI_FONT_FAMILY
+    _ui_font_loaded = True
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance()
+    if app is not None:
+        f = QFont(UI_FONT_FAMILY)
+        f.setPixelSize(13)
+        app.setFont(f)
+    return UI_FONT_FAMILY
 
 
 def display_font(px):

@@ -211,24 +211,33 @@ class TestStore(unittest.TestCase):
         self.assertEqual(len(s2.data["customers"]), 1)
         self.assertEqual(s2.settings["root_path"], "X:/y")
         self.assertEqual(s2.settings["hotkeys"]["shot_first"], "Ctrl+Alt+F2")
-        self.assertEqual(s2.settings["hotkeys"]["shot_last"], "Ctrl+Alt+4")
+        self.assertEqual(s2.settings["hotkeys"]["shot_last"], DEFAULT_HOTKEYS["shot_last"])
         self.assertEqual(s2.games(), ["g"])
 
     def test_legacy_default_hotkeys_migrate(self):
         fd, path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         os.remove(path)
+        old_defaults = {"toggle_overlay": "Ctrl+Alt+Shift+D", "next_step": "Ctrl+Alt+Enter",
+                        "shot_first": "Ctrl+Alt+2", "shot_mid": "Ctrl+Alt+3", "shot_last": "Ctrl+Alt+4",
+                        "shot_any": "Ctrl+Alt+1", "toggle_pause": "Ctrl+Alt+Space", "finish": "Ctrl+Alt+0",
+                        "toggle_clickthrough": "Ctrl+Alt+Shift+M", "video_toggle": "Ctrl+Alt+Shift+K",
+                        "video_back": "Ctrl+Alt+Shift+J", "video_forward": "Ctrl+Alt+Shift+L"}
         s = Store(path)
-        s.set_settings({"hotkeys": {"toggle_overlay": "Ctrl+Alt+D",          # 旧默认 → 换成新默认
-                                    "toggle_clickthrough": "Ctrl+Alt+Shift+P",
-                                    "shot_first": "Ctrl+Alt+F9",           # 自己改过的 → 不动
-                                    "step1_done": "Ctrl+Alt+1"}})          # 旧版遗留键
+        s.set_settings({"hotkeys": {**old_defaults, "shot_first": "Ctrl+Alt+F9"}})
+        hk = Store(path).settings["hotkeys"]
+        for name in old_defaults:
+            if name == "shot_first":
+                continue
+            self.assertEqual(hk[name], DEFAULT_HOTKEYS[name], name)
+        self.assertEqual(hk["shot_first"], "Ctrl+Alt+F9")
+        self.assertEqual(len(set(DEFAULT_HOTKEYS.values())), len(DEFAULT_HOTKEYS))
+
+        # 更早期版本默认组合也会迁移到新默认
+        s.set_settings({"hotkeys": {"toggle_overlay": "Ctrl+Alt+D", "toggle_clickthrough": "Ctrl+Alt+Shift+P"}})
         hk = Store(path).settings["hotkeys"]
         self.assertEqual(hk["toggle_overlay"], DEFAULT_HOTKEYS["toggle_overlay"])
-        for name in LEGACY_HOTKEYS:
-            self.assertEqual(hk[name], DEFAULT_HOTKEYS[name])
-        self.assertEqual(hk["shot_first"], "Ctrl+Alt+F9")
-        self.assertEqual(hk["next_step"], "Ctrl+Alt+Enter")
+        self.assertEqual(hk["toggle_clickthrough"], DEFAULT_HOTKEYS["toggle_clickthrough"])
 
 
 class TestMisc(unittest.TestCase):

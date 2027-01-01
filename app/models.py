@@ -63,10 +63,11 @@ def new_plan(date_str):
     return {"date": date_str, "items": [], "removed_sources": [], "initialized": False}
 
 
-def new_plan_item(type_, name, game, content, est_minutes=None, source_id=None, icon=None):
+def new_plan_item(type_, name, game, content, est_minutes=None, source_id=None, icon=None, is_quick=False):
     return {
         "id": uid(),
         "type": type_,                # daily | temp
+        "is_quick": bool(is_quick),   # 快速任务标记（仍按临时任务规则顺延）
         "source_id": source_id,
         "name": name, "game": game, "content": content,
         "est_minutes": est_minutes,
@@ -96,6 +97,7 @@ def new_task(date_str, item):
         "plan_item_id": item["id"],
         "source_id": item.get("source_id"),
         "type": item["type"],
+        "is_quick": bool(item.get("is_quick", False)),
         "name": item["name"], "game": item["game"], "content": item["content"],
         "est_minutes": item.get("est_minutes"),
         "amount": item.get("amount"),

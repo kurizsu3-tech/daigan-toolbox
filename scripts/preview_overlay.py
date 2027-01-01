@@ -3,8 +3,10 @@
 只会让某一行画一半（曾经因此出现过"任务名消失"的 bug）。
 用法：python scripts/preview_overlay.py
 """
+import atexit
 import datetime as dt
 import os
+import shutil
 import sys
 import tempfile
 
@@ -63,10 +65,11 @@ def main():
     app = QApplication(sys.argv)
     assets.load_fonts()
     app.setStyleSheet(st.qss())
-    fd, path = tempfile.mkstemp(suffix=".json")
-    os.close(fd)
-    os.remove(path)
+    tmpdir = tempfile.mkdtemp(prefix="daigan-preview-overlay-")
+    atexit.register(shutil.rmtree, tmpdir, True)
+    path = os.path.join(tmpdir, "data.json")
     store = Store(path)
+    store.set_settings({"root_path": os.path.join(tmpdir, "shots")})
     obs = ObsClient()
     obs._set_state("connected")          # 预览里当 OBS 已就绪，录制条显示白色“录制”
     ctrl = Controller(store, obs)

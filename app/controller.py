@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import capture, naming, scheduler as S, timefmt, win32util
 from .constants import KIND_FIRST, KIND_LAST, KIND_MID, STEP_DONE, STEP_FIRST, STEP_LAST, STEP_LOGIN, STEP_WORK
-from .models import new_customer, new_plan_item, new_task, now_iso, uid
+from .models import new_customer, new_plan_item, new_task, now_iso, parse_price_number, uid
 from .obs import STATE_CONNECTED, STATE_RECORDING
 
 
@@ -39,6 +39,7 @@ class Controller(QObject):
         self._media = None        # 网页视频控制后端，首次使用时才创建
         self._overtime_warned = set()
         self._last_disk_warn = 0.0
+        self._last_weekly_check = 0.0
         self._note_dirty = False
         self._note_timer = QTimer(self)
         self._note_timer.setSingleShot(True)
@@ -79,7 +80,7 @@ class Controller(QObject):
         return dt.date.fromisoformat(d) if isinstance(d, str) else d
 
     def boot(self):
-        """启动：顺延临时任务、生成今天的计划、恢复没做完的任务。返回要提示用户的信息。"""
+        """启动：周备份与日志清理、顺延临时任务、生成今天的计划、恢复没做完的任务。返回要提示用户的信息。"""
         today = date.today()
         try:
             self.store.auto_backup()
@@ -92,7 +93,7 @@ class Controller(QObject):
         self._timer.start()
         notes = []
         if sync_added:
-            notes.append(f"启动同步检查：已将 {sync_added} 项总表日常任务补进今天的计划和任务表")
+            notes.append(f"启动同步检查：已将 {sync_added} 项客户表日常任务补进今天的计划和任务表")
         if moved:
             names = {m[2]: m[0] for m in moved}
             notes.append(f"有 {len(names)} 个之前没做完的临时任务顺延到了今天")
@@ -106,7 +107,55 @@ class Controller(QObject):
             else:
                 self.data["current"] = None
         self.store.save()
+        self._run_housekeeping()
+        self.log_operation("系统", "启动检查", f"补入日常 {sync_added} 项；顺延临时任务 {len(moved)} 项")
         return notes
+
+    def log_operation(self, category, action, detail="", target_id=None):
+        try:
+            entry = self.store.append_log(action, detail=detail, category=category, target_id=target_id)
+        except OSError:
+            return None
+        return entry
+
+    @staticmethod
+    def _log_value(value):
+        if value is None or value == "":
+            return "空"
+        if isinstance(value, bool):
+            return "是" if value else "否"
+        labels = {"todo": "待开始", "skip": "跳过", "inprogress": "进行中", "done": "完成",
+                  "aborted": "中断", "daily": "日常", "temp": "临时"}
+        if isinstance(value, str) and value in labels:
+            return labels[value]
+        if isinstance(value, dict) and "type" in value:
+            return S.schedule_text(value)
+        if isinstance(value, (list, dict)):
+            return str(value)
+        return str(value)
+
+    def _diff_detail(self, before, after, labels):
+        parts = []
+        for key, label in labels.items():
+            if key in before and key in after and before[key] != after[key]:
+                parts.append(f"{label}：{self._log_value(before[key])} → {self._log_value(after[key])}")
+        return "；".join(parts)
+
+    def _run_housekeeping(self):
+        removed = 0
+        try:
+            removed = self.store.cleanup_logs(keep_days=7, today=self.today())
+        except OSError:
+            pass
+        try:
+            weekly = self.store.weekly_backup(now=dt.datetime.combine(self.today(), dt.datetime.now().time()))
+        except OSError:
+            weekly = None
+        self._last_weekly_check = time.time()
+        if weekly:
+            self.log_operation("数据", "每周自动备份", os.path.basename(weekly))
+        if removed:
+            self.log_operation("数据", "清理过期日志", f"自动删除超过 7 天的日志文件 {removed} 个")
 
     def startup_sync_today(self):
         """每次启动做一次同步检查：清理旧版本残留在今日计划 removed_sources 里的客户 id，
@@ -146,6 +195,7 @@ class Controller(QObject):
             self.data["tasks"].append(task)
             self.store.invalidate_tasks()
             it["task_id"] = task["id"]
+            self._prepare_task_folder(task)
             return task, True
         return task, False
 
@@ -190,14 +240,18 @@ class Controller(QObject):
             self.store.save()
 
     def _check_day(self):
+        if time.time() - self._last_weekly_check >= 3600:
+            self._run_housekeeping()
         today = date.today()
         if today == self._day:
             return
+        self._run_housekeeping()
         self._day = today
         S.rollover(self.data, today)
         self._ensure_plan(today)
         self.store.save()
         self.changed.emit()
+        self.log_operation("系统", "跨日切换", f"切换到 {today.isoformat()}，当日计划已更新")
         self.toast.emit("info", "新的一天，当日计划已更新")
 
     # ---------- 查询 ----------
@@ -260,17 +314,60 @@ class Controller(QObject):
         return bool(task and task["segments"] and task["segments"][-1][1] is None)
 
     # ---------- 当日计划 ----------
-    def add_temp(self, d, name, game, content, est=None, icon=None):
+    def quick_defaults(self, name=""):
+        """快速任务的补齐来源：优先同名客户，其次最近一次任务，再退回第一个启用客户。"""
+        customers = self.data.get("customers", [])
+        key = (name or "").strip().casefold()
+        matched = next((c for c in customers if key and c.get("name", "").casefold() == key), None)
+        enabled = [c for c in customers if c.get("enabled", True)]
+        fallback_c = enabled[0] if enabled else (customers[0] if customers else {})
+
+        def sort_time(t):
+            segs = t.get("segments") or []
+            return segs[-1][0] if segs and segs[-1] else (t.get("created_at") or "")
+
+        indexed_tasks = list(enumerate(self.data.get("tasks", [])))
+        recent = max(indexed_tasks, key=lambda pair: (sort_time(pair[1]), pair[0]), default=(0, {}))[1]
+        name0 = (name or "").strip() or matched and matched.get("name") or recent.get("name") or fallback_c.get("name") or "临时客户"
+        primary = matched or recent or fallback_c
+        game0 = (primary.get("game") or fallback_c.get("game") or (self.store.games() or [""])[0] or "未分类")
+        content0 = (primary.get("content") or fallback_c.get("content") or "日常代肝")
+        est0 = primary.get("est_minutes") if primary.get("est_minutes") is not None else fallback_c.get("est_minutes")
+        icon0 = primary.get("icon") or fallback_c.get("icon") or ""
+        amount = parse_price_number((matched or fallback_c).get("price")) if (matched or fallback_c) else None
+        if amount is None and recent:
+            amount = recent.get("amount")
+        return {"name": name0, "game": game0, "content": content0,
+                "est_minutes": est0, "icon": icon0, "amount": amount}
+
+    def add_temp(self, d, name, game, content, est=None, icon=None, is_quick=False):
         d = self._as_day(d)
         plan = self._ensure_plan(d)
-        it = new_plan_item("temp", name or "临时任务", game or "", content or "", est, icon=icon)
+        defaults = self.quick_defaults(name) if is_quick else {}
+        if is_quick:
+            name = name or defaults["name"]
+            game = game or defaults["game"]
+            content = content or defaults["content"]
+            est = est if est is not None else defaults["est_minutes"]
+            icon = icon or defaults["icon"] or None
+        it = new_plan_item("temp", name or "临时任务", game or "", content or "", est,
+                           icon=icon, is_quick=is_quick)
+        if is_quick and defaults.get("amount") is not None:
+            it["amount"] = defaults["amount"]
         it["root_id"] = it["id"]
         plan["items"].append(it)
-        self._ensure_task_for_item(d.isoformat(), it)
+        task, _ = self._ensure_task_for_item(d.isoformat(), it)
         self.store.save()
+        kind = "快速任务" if is_quick else "临时任务"
+        self.log_operation("任务", f"新增{kind}",
+                           f"{it['name']}｜{it['game']}｜{it['content']}｜计划日期 {d.isoformat()}｜文件夹 {task.get('folder') or ''}",
+                           target_id=it["id"])
         self.changed.emit()
         self.taskChanged.emit()
         return it
+
+    def add_quick(self, d, name="", game="", content="", est=None, icon=None):
+        return self.add_temp(d, name, game, content, est, icon=icon, is_quick=True)
 
     def remove_item(self, d, item_id):
         return self.remove_items(d, [item_id]) > 0
@@ -288,11 +385,11 @@ class Controller(QObject):
         n_items, _nt, _failed = (self._sync_delete(item_refs=[(d.isoformat(), it["id"]) for it in temp_items],
                                                    delete_files=False) if temp_items else (0, 0, 0))
         if skipped_daily and not n_items:
-            self.toast.emit("warn", "日常任务不能直接在当日计划里删除，请到「总表」停用或删除对应客户")
+            self.toast.emit("warn", "日常任务不能直接在当日计划里删除，请到「客户表」停用或删除对应客户")
         elif n_items:
             msg = f"已删除 {n_items} 项任务（当日计划与任务表同步移除，文件保留）"
             if skipped_daily:
-                msg += f"；{skipped_daily} 项日常任务已跳过（请到总表管理）"
+                msg += f"；{skipped_daily} 项日常任务已跳过（请到客户表管理）"
             self.toast.emit("info", msg)
         return n_items
 
@@ -349,6 +446,13 @@ class Controller(QObject):
 
         failed = self._recycle_tasks_files(removed_tasks) if delete_files else 0
         self.store.save()
+        for t in removed_tasks:
+            self.log_operation("任务", "删除任务记录",
+                               f"{t.get('name')}｜{t.get('game')}｜{t.get('content')}｜任务日期 {t.get('date')}" +
+                               ("｜文件移入回收站" if delete_files else "｜文件保留"),
+                               target_id=t.get("id"))
+        if not removed_tasks and removed_items_count:
+            self.log_operation("任务", "删除计划项", f"同步移除计划项 {removed_items_count} 项")
         self.taskChanged.emit()
         self.changed.emit()
         return removed_items_count, len(removed_tasks), failed
@@ -426,6 +530,7 @@ class Controller(QObject):
             if task["status"] != "inprogress" and task["segments"] and task["segments"][-1][1] is None:
                 task["segments"][-1][1] = now_iso()
         self.store.save()
+        self.log_operation("任务", "修改状态", f"{it.get('name')}：状态改为 {self._log_value(status)}", target_id=it.get("id"))
         self.changed.emit()
         self.taskChanged.emit()
 
@@ -439,11 +544,12 @@ class Controller(QObject):
     ITEM_FIELDS = ("name", "game", "content", "est_minutes", "note", "icon", "amount")
 
     def update_item(self, d, item_id, sync_customer=False, **fields):
-        """改计划里某一项的属性。已经开始的任务同步改它的任务记录；日常项可以选择连总表一起改。"""
+        """改计划里某一项的属性。已经开始的任务同步改它的任务记录；日常项可以选择连客户表一起改。"""
         d = self._as_day(d)
         _, it = self.store.plan_item(d.isoformat(), item_id)
         if not it:
             return
+        before = copy.deepcopy(it)
         for k in self.ITEM_FIELDS:
             if k in fields:
                 it[k] = fields[k]
@@ -464,6 +570,10 @@ class Controller(QObject):
                     if k in fields and k not in ("note", "amount"):
                         c[k] = fields[k]
         self.store.save()
+        detail = self._diff_detail(before, it, {"name": "客户", "game": "游戏", "content": "内容",
+                                                 "est_minutes": "预计用时", "amount": "金额", "note": "备注", "icon": "图标"})
+        if detail:
+            self.log_operation("任务", "修改计划项", f"{it.get('name')}｜{detail}", target_id=it.get("id"))
         self.changed.emit()
         if task:
             self.taskChanged.emit()
@@ -496,6 +606,8 @@ class Controller(QObject):
                 self._assign_record(task)
                 self.data["current"]["step"] = STEP_DONE
         self.store.save()
+        self.log_operation("任务", "勾选完成" if it["status"] == "done" else "取消完成",
+                           f"{it.get('name')}｜{it.get('game')}｜{it.get('content')}", target_id=it.get("id"))
         self.changed.emit()
         self.taskChanged.emit()
 
@@ -517,10 +629,12 @@ class Controller(QObject):
             self.data["tasks"].append(task)
             self.store.invalidate_tasks()
             it["task_id"] = task["id"]
+            self._prepare_task_folder(task)
         it["status"] = "inprogress"
         self.data["current"] = {"date": d.isoformat(), "item_id": it["id"], "task_id": task["id"],
                                 "step": STEP_LOGIN if not task["segments"] else STEP_WORK}
         self.store.save()
+        self.log_operation("任务", "开始任务", f"{it.get('name')}｜{it.get('game')}｜{it.get('content')}", target_id=task["id"])
         self.changed.emit()
         self.taskChanged.emit()
         return task
@@ -546,8 +660,11 @@ class Controller(QObject):
 
     def take_shot(self, kind, label="", region=None):
         task = self.current_task()
-        if not task or self.step in (None, STEP_LOGIN, STEP_DONE):
+        if not task:
             self.toast.emit("warn", "先在列表里选一个任务点开始")
+            return None
+        if self.step in (None, STEP_LOGIN, STEP_DONE):
+            self.toast.emit("warn", "请先完成「上号」，进入首图步骤后再截图")
             return None
         if region is None:
             region = bool(self.settings.get("region_capture", True))
@@ -593,6 +710,7 @@ class Controller(QObject):
             self._set_step(STEP_LAST)     # 首图不自动推进：可能要连着截好几张，由用户点"下一步"
         self._assign_record(task)
         self.store.save()
+        self.log_operation("任务", f"保存{kind}", f"{task.get('name')}｜{os.path.basename(path)}", target_id=task.get("id"))
         self.taskChanged.emit()
         self.toast.emit("info", f"已保存 {os.path.basename(path)}")
 
@@ -999,6 +1117,7 @@ class Controller(QObject):
         self._set_step(STEP_DONE)
         self.flush_note()
         self.store.save()
+        self.log_operation("任务", "完成任务", f"{task.get('name')}｜{task.get('game')}｜{task.get('content')}", target_id=task["id"])
         self.changed.emit()
         return task
 
@@ -1013,6 +1132,7 @@ class Controller(QObject):
             it["status"] = "aborted"
         self._maybe_stop_record(task)
         self.store.save()
+        self.log_operation("任务", "中断任务", f"{task.get('name')}｜{task.get('content')}", target_id=task["id"])
         self.close_current()
         self.toast.emit("info", f"「{task['content']}」已标记为中断，用时已记入任务表")
 
@@ -1023,15 +1143,14 @@ class Controller(QObject):
         self.changed.emit()
 
     # ---------- 任务表 ----------
-    TASK_FIELDS = ("name", "game", "content", "type", "note", "date", "est_minutes", "icon", "amount")
+    TASK_FIELDS = ("name", "game", "content", "type", "is_quick", "note", "date", "est_minutes", "icon", "amount")
 
     def update_task(self, task_id, sync_customer=False, **fields):
-        """改任务表里的一行：name / game / content / type / status / note / date / segments / est_minutes / icon。
-        客户、内容、备注、用时、图标会同步回当天计划里的那一项（还在的话）；
-        sync_customer=True 时日常客户还会把属性同步回总表。"""
+        """改任务表里的一行，并把关联计划项、可选的客户表属性一并同步。"""
         task = self.store.task(task_id)
         if not task:
             return
+        before = copy.deepcopy(task)
         old_date = task["date"]
         _, item = self.store.plan_item(old_date, task["plan_item_id"])
         for k in self.TASK_FIELDS:
@@ -1046,7 +1165,7 @@ class Controller(QObject):
             if task["segments"] and task["segments"][-1][1] is None and task["status"] != "inprogress":
                 task["segments"][-1][1] = now_iso()
         if item is not None and item.get("task_id") == task_id:
-            for k in ("name", "game", "content", "note", "est_minutes", "icon", "amount"):
+            for k in ("name", "game", "content", "note", "est_minutes", "icon", "amount", "type", "is_quick"):
                 if k in fields:
                     item[k] = fields[k]
             if any(k in fields for k in ("name", "game", "content", "est_minutes", "icon")):
@@ -1060,6 +1179,16 @@ class Controller(QObject):
                     if k in fields:
                         c[k] = fields[k]
         self.store.save()
+        after = dict(task)
+        if "segments" in fields:
+            before["segments"] = f"{len(before.get('segments') or [])} 段"
+            after["segments"] = f"{len(task.get('segments') or [])} 段"
+        detail = self._diff_detail(before, after, {
+            "name": "客户", "game": "游戏", "content": "内容", "date": "日期", "amount": "金额",
+            "status": "状态", "note": "备注", "est_minutes": "预计用时", "type": "类型",
+            "is_quick": "快速任务", "segments": "时间段"})
+        if detail:
+            self.log_operation("任务", "修改任务", f"{task.get('name')}｜{detail}", target_id=task_id)
         self.changed.emit()
         if self.current_task() and self.current_task()["id"] == task_id:
             self.taskChanged.emit()
@@ -1111,6 +1240,7 @@ class Controller(QObject):
         task["merged_first" if kind == KIND_FIRST else "merged_last"] = path
         task["merged_parts_" + ("first" if kind == KIND_FIRST else "last")] = parts
         self.store.save()
+        self.log_operation("任务", f"合并{kind}", f"{task.get('name')}｜{len(valid)} 张 → {os.path.basename(path)}", target_id=task.get("id"))
         msg = f"已合并 {len(valid)} 张{kind}"
         if len(parts) > 1:
             msg += f"（超长拆成 {len(parts)} 张）"
@@ -1127,28 +1257,43 @@ class Controller(QObject):
         self.changed.emit()
         return path
 
-    # ---------- 总表 ----------
+    # ---------- 客户表 ----------
     def save_customer(self, form, cid=None):
         if cid:
             c = self.store.customer(cid)
             if not c:
                 return None
+            before = copy.deepcopy(c)
             c.update(form)
+            action = "修改客户"
         else:
             c = new_customer(form["name"], form["game"], form["content"], form["schedule"],
                              form.get("est_minutes"), form.get("price", ""), form.get("contact", ""),
                              form.get("account_note", ""), form.get("note", ""), form.get("icon", ""))
             c["order"] = len(self.data["customers"])
             self.data["customers"].append(c)
+            before = None
+            action = "新增客户"
         self._ensure_plan(self.today())
         self.store.save()
+        if before is None:
+            detail = f"{c['name']}｜{c['game']}｜{c['content']}｜{S.schedule_text(c['schedule'])}｜价格 {c.get('price') or '未填'}"
+        else:
+            detail = self._diff_detail(before, c, {
+                "name": "客户", "game": "游戏", "content": "内容", "schedule": "周期",
+                "est_minutes": "预计用时", "price": "价格", "contact": "联系方式",
+                "note": "备注", "enabled": "启用"}) or "无字段变化"
+        self.log_operation("客户", action, detail, target_id=c["id"])
         self.changed.emit()
         return c
 
     def delete_customer(self, cid):
+        target = self.store.customer(cid)
         self.data["customers"] = [c for c in self.data["customers"] if c["id"] != cid]
         self._ensure_plan(self.today())
         self.store.save()
+        if target:
+            self.log_operation("客户", "删除客户", f"{target['name']}｜{target['game']}｜{target['content']}", target_id=cid)
         self.changed.emit()
 
     def set_customer_enabled(self, cid, enabled):
@@ -1157,6 +1302,8 @@ class Controller(QObject):
             c["enabled"] = bool(enabled)
             self._ensure_plan(self.today())
             self.store.save()
+            self.log_operation("客户", "启用客户" if enabled else "停用客户",
+                               f"{c['name']}｜{c['game']}", target_id=cid)
             self.changed.emit()
 
     def clone_customer(self, cid):
@@ -1172,6 +1319,7 @@ class Controller(QObject):
         self.data["customers"].append(c)
         self._ensure_plan(self.today())
         self.store.save()
+        self.log_operation("客户", "复制客户", f"由「{src['name']}」复制为「{c['name']}」", target_id=c["id"])
         self.changed.emit()
         return c
 
@@ -1192,7 +1340,7 @@ class Controller(QObject):
             if dedup and key in existing:
                 continue
             new = new_plan_item("temp", it.get("name"), it.get("game"), it.get("content"),
-                                it.get("est_minutes"), icon=it.get("icon"))
+                                it.get("est_minutes"), icon=it.get("icon"), is_quick=it.get("is_quick", False))
             new["root_id"] = new["id"]
             new["note"] = it.get("note") or ""
             new["amount"] = it.get("amount")
@@ -1217,7 +1365,7 @@ class Controller(QObject):
         dst_day = self._as_day(dst_day) if dst_day is not None else d
         dst_plan = self.plan(dst_day)
         new = new_plan_item("temp", src.get("name"), src.get("game"), src.get("content"),
-                            src.get("est_minutes"), icon=src.get("icon"))
+                            src.get("est_minutes"), icon=src.get("icon"), is_quick=src.get("is_quick", False))
         new["root_id"] = new["id"]
         new["note"] = src.get("note") or ""
         new["amount"] = src.get("amount")
@@ -1260,10 +1408,32 @@ class Controller(QObject):
                 self.videoSessionsFound.emit([])
         threading.Thread(target=run, name="gsmtc-list", daemon=True).start()
 
-    # ---------- OBS ----------
+    # ---------- OBS / 任务文件夹 ----------
+    def ensure_day_folder(self, day):
+        d = self._as_day(day)
+        folder = naming.day_folder(self.settings["root_path"], d.isoformat())
+        os.makedirs(folder, exist_ok=True)
+        return folder
+
+    def _prepare_task_folder(self, task):
+        try:
+            folder = self._ensure_task_folder(task)
+            return folder
+        except OSError as e:
+            self.toast.emit("warn", f"任务文件夹创建失败：{e}")
+            return None
+
     def _ensure_task_folder(self, task):
         if not task.get("folder"):
-            task["folder"] = naming.task_folder(self.settings["root_path"], task)
+            base = naming.task_folder(self.settings["root_path"], task)
+            candidate = base
+            used = {os.path.normcase(os.path.abspath(t["folder"])) for t in self.data.get("tasks", [])
+                    if t is not task and t.get("folder")}
+            n = 2
+            while os.path.normcase(os.path.abspath(candidate)) in used:
+                candidate = f"{base}_{n}"
+                n += 1
+            task["folder"] = candidate
         os.makedirs(task["folder"], exist_ok=True)
         return task["folder"]
 
@@ -1296,7 +1466,7 @@ class Controller(QObject):
             self.obs.stop_record()
             return
         if self.obs.state != STATE_CONNECTED:
-            self.toast.emit("warn", f"OBS {self.obs.state_text}，还录不了")
+            self.toast.emit("warn", f"{self.obs.state_text}，还录不了")
             return
         task = self.current_task()
         self._recording_task_id = task["id"] if task else None
@@ -1441,6 +1611,7 @@ class Controller(QObject):
         self.data["current"] = None
         self._ensure_plan(self.today())
         self.store.save()
+        self.log_operation("数据", "恢复备份", f"备份文件：{os.path.basename(backup_path)}" + (f"；原数据备份：{os.path.basename(pre)}" if pre else ""))
         self.changed.emit()
         self.taskChanged.emit()
         self.overlay_changed.emit()

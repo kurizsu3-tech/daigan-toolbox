@@ -2,8 +2,10 @@
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import tempfile
+import uuid
 
 from .constants import DATA_FILE, LEGACY_HOTKEYS, default_settings
 
@@ -38,14 +40,15 @@ class Store:
         self._tmap = {}
         return self.data
 
-    def _atomic_write(self, data):
-        folder = os.path.dirname(self.path)
+    def _atomic_write(self, data, path=None):
+        target = os.path.abspath(path or self.path)
+        folder = os.path.dirname(target)
         os.makedirs(folder, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix="data-", suffix=".json", dir=folder)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, self.path)
+            os.replace(tmp, target)
         except Exception:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -127,6 +130,117 @@ class Store:
         self._atomic_write(incoming)
         self.data = self._load()
         return pre_backup
+
+    @property
+    def weekly_backups_dir(self):
+        return os.path.join(self.backups_dir, "weekly")
+
+    @staticmethod
+    def week_key(day):
+        iso = day.isocalendar()
+        return f"{iso[0]}-W{iso[1]:02d}"
+
+    def weekly_backups(self):
+        folder = self.weekly_backups_dir
+        if not os.path.isdir(folder):
+            return []
+        files = [os.path.join(folder, n) for n in os.listdir(folder)
+                 if n.startswith("weekly-") and n.endswith(".json")
+                 and os.path.isfile(os.path.join(folder, n))]
+        return sorted(files, key=lambda p: (os.path.getmtime(p), p), reverse=True)
+
+    def weekly_backup(self, now=None, force=False, max_keep=16):
+        """每个 ISO 周自动保留一份完整数据备份；force=True 立即另存一份。新建时返回路径，已有本周自动备份时返回 None。"""
+        now = now or dt.datetime.now()
+        wk = self.week_key(now.date())
+        os.makedirs(self.weekly_backups_dir, exist_ok=True)
+        existing = [p for p in self.weekly_backups()
+                    if os.path.basename(p).startswith(f"weekly-{wk}_")]
+        if existing and not force:
+            return None
+        stamp = now.strftime("%Y-%m-%d_%H%M%S")
+        dest = os.path.join(self.weekly_backups_dir, f"weekly-{wk}_{stamp}.json")
+        n = 2
+        while os.path.exists(dest):
+            dest = os.path.join(self.weekly_backups_dir, f"weekly-{wk}_{stamp}_{n}.json")
+            n += 1
+        self._atomic_write(self.data, dest)
+        files = self.weekly_backups()
+        for old in files[max(1, int(max_keep)):]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return dest
+
+    # ---------- 每日操作日志 ----------
+    LOG_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.json$")
+
+    @property
+    def logs_dir(self):
+        stem = os.path.splitext(os.path.basename(self.path))[0] or "data"
+        return os.path.join(os.path.dirname(os.path.abspath(self.path)), "logs", stem)
+
+    def log_path(self, day_str):
+        return os.path.join(self.logs_dir, f"{day_str}.json")
+
+    def append_log(self, action, detail="", category="任务", target_id=None, when=None):
+        now = when or dt.datetime.now()
+        if isinstance(now, dt.date) and not isinstance(now, dt.datetime):
+            now = dt.datetime.combine(now, dt.time())
+        day_str = now.date().isoformat()
+        entry = {
+            "id": uuid.uuid4().hex[:12],
+            "time": now.strftime("%H:%M:%S"),
+            "timestamp": now.replace(microsecond=0).isoformat(),
+            "category": category or "其他",
+            "action": action or "操作",
+            "detail": str(detail or ""),
+            "target_id": target_id or "",
+        }
+        path = self.log_path(day_str)
+        rows = self.daily_logs(day_str)
+        rows.append(entry)
+        self._atomic_write(rows[-5000:], path)
+        self.cleanup_logs(today=now.date())
+        return entry
+
+    def daily_logs(self, day):
+        day_str = day.isoformat() if isinstance(day, dt.date) else str(day)
+        path = self.log_path(day_str)
+        if not os.path.isfile(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+        return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+
+    def cleanup_logs(self, keep_days=7, today=None):
+        """删除超过 keep_days 天的按日操作日志，返回删除文件数。"""
+        today_d = today or dt.date.today()
+        if isinstance(today_d, dt.datetime):
+            today_d = today_d.date()
+        cutoff = today_d - dt.timedelta(days=int(keep_days))
+        removed = 0
+        if not os.path.isdir(self.logs_dir):
+            return 0
+        for name in os.listdir(self.logs_dir):
+            m = self.LOG_FILE_RE.match(name)
+            if not m:
+                continue
+            try:
+                log_day = dt.date.fromisoformat(m.group(1))
+            except ValueError:
+                continue
+            if log_day < cutoff:
+                try:
+                    os.remove(os.path.join(self.logs_dir, name))
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     # ---------- 设置 ----------
     @property

@@ -1,5 +1,5 @@
 """界面层公用小工具：登记当前悬浮窗；弹对话框 / 菜单 / 文件选择时让悬浮窗暂时退到下面，否则会挡住按钮。"""
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 _overlay = None
 
@@ -52,16 +52,6 @@ def pick_open_file(parent, title, start="", name_filter=""):
     if exec_dialog(dlg) == QFileDialog.DialogCode.Accepted:
         return dlg.selectedFiles()[0]
     return ""
-
-
-def ask_text(parent, title, label, text=""):
-    dlg = QInputDialog(parent)
-    dlg.setWindowTitle(title)
-    dlg.setLabelText(label)
-    dlg.setTextValue(text)
-    if exec_dialog(dlg) == QInputDialog.DialogCode.Accepted:
-        return dlg.textValue(), True
-    return "", False
 
 
 def ask_yes(parent, title, text):

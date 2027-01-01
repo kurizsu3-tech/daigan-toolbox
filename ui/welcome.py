@@ -11,7 +11,7 @@ from .widgets import logo_pixmap
 SECTIONS = [
     ("clipboard", "任务计划与金额", "分步做单记金额，月底自动汇总", ""),
     ("camera", "截图标注与合并", "框选可打码，拼图直接发老板", ""),
-    ("video_camera", "网页视频热键", "不切窗口控制网页播放与快进", "Ctrl+Alt+Shift+K / J / L"),
+    ("video_camera", "网页视频热键", "不切窗口控制网页播放与快进", "Alt+K / J / L"),
     ("clapper_board", "OBS 录制与计时", "暂停联动录像，录像自动归档", ""),
     ("computer_mouse", "穿透与折叠暂停", "点穿透钮即关，收起能暂停", ""),
     ("bar_chart", "备份与回收站", "自动备份可恢复，清理可还原", ""),

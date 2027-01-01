@@ -8,11 +8,11 @@ from app.constants import APP_NAME, APP_VERSION
 from . import assets, style as st
 from .background import BackgroundWidget
 from .settings_view import SettingsView
-from .views import CalendarView, CustomersView, PlanView, TasksView
+from .views import CalendarView, CustomersView, PlanView, TaskCenterView, TasksView
 from .widgets import ChamferPanel, CharacterArt, RibbonTabs, SpeechBubble, StripedProgress, logo_pixmap
 
-NAV = [("plan", "当日计划", "clipboard"), ("customers", "总表", "card_index"), ("calendar", "日历", "calendar"),
-       ("tasks", "任务表", "scroll"), ("settings", "设置", "gear")]
+NAV = [("plan", "当日计划", "clipboard"), ("tasks", "任务管理", "tasks"), ("calendar", "日历", "calendar"),
+       ("settings", "设置", "gear")]
 
 CHAT_LINES = [
     "今天也辛苦啦，小栀为您加油！",
@@ -116,7 +116,7 @@ class SidePanel(ChamferPanel):
         n = len(items)
         done = sum(1 for it in items if it["status"] == "done")
         if n == 0:
-            text = "今天还没有任务。\n去「总表」加客户，或者加个临时任务。"
+            text = "今天还没有任务。\n去「任务管理 → 客户表」加客户，或者加个快速任务。"
         elif done == n:
             text = "今天的任务全部完成啦！\n记得把合并图发给老板～"
         else:
@@ -161,7 +161,7 @@ class SidePanel(ChamferPanel):
         n = len(items)
         done = sum(1 for it in items if it["status"] == "done")
         inprog = sum(1 for it in items if it["status"] == "inprogress")
-        todo = n - done - inprog - sum(1 for it in items if it["status"] == "skip")
+        todo = sum(1 for it in items if it["status"] == "todo")
         self.chip_labels[0].setText(str(todo))
         self.chip_labels[1].setText(str(inprog))
         self.chip_labels[2].setText(str(done))
@@ -260,10 +260,11 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.plan_view = PlanView(ctrl)
         self.customers_view = CustomersView(ctrl)
-        self.calendar_view = CalendarView(ctrl)
         self.tasks_view = TasksView(ctrl)
+        self.task_center_view = TaskCenterView(ctrl, self.tasks_view, self.customers_view)
+        self.calendar_view = CalendarView(ctrl)
         self.settings_view = SettingsView(ctrl, hotkeys, obs)
-        for w in (self.plan_view, self.customers_view, self.calendar_view, self.tasks_view, self.settings_view):
+        for w in (self.plan_view, self.task_center_view, self.calendar_view, self.settings_view):
             self.stack.addWidget(w)
         card = ChamferPanel(dark=False, cut=16)
         card.setObjectName("mainCard")
@@ -315,6 +316,11 @@ class MainWindow(QMainWindow):
         self.side.refresh()
 
     def show_page(self, key):
+        inner_tab = None
+        if key == "customers":
+            key, inner_tab = "tasks", 1
+        elif key == "tasks":
+            inner_tab = 0
         cur_w = self.stack.currentWidget()
         if cur_w is self.settings_view and key != "settings" and hasattr(self.settings_view, "confirm_leave"):
             if not self.settings_view.confirm_leave():
@@ -323,6 +329,8 @@ class MainWindow(QMainWindow):
         idx = [k for k, _t, _i in NAV].index(key)
         changed = self.stack.currentIndex() != idx
         self.stack.setCurrentIndex(idx)
+        if inner_tab is not None:
+            self.task_center_view.tabs.setCurrentIndex(inner_tab)
         self.tabs.set_current(key, emit=False, instant=self.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen))
         self.tabs.update()
         self.refresh()

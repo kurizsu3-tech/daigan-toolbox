@@ -10,58 +10,6 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from . import assets, style as st
 
 
-def chamfer_path(rect, cut=14, corner="tr"):
-    x1, y1, x2, y2 = rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1
-    if corner == "tr":
-        pts = [(x1, y1), (x2 - cut, y1), (x2, y1 + cut), (x2, y2), (x1, y2)]
-    elif corner == "bl":
-        pts = [(x1, y1), (x2, y1), (x2, y2), (x1 + cut, y2), (x1, y2 - cut)]
-    else:
-        pts = [(x1 + cut, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1 + cut)]
-    path = QPainterPath()
-    path.addPolygon(QPolygonF([QPointF(x, y) for x, y in pts]))
-    path.closeSubpath()
-    return path
-
-
-def paint_dotgrid(p, rect, color, spacing=14, r=1.0):
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(color)
-    y = rect.top() + spacing / 2
-    while y < rect.bottom():
-        x = rect.left() + spacing / 2
-        while x < rect.right():
-            p.drawEllipse(QPointF(x, y), r, r)
-            x += spacing
-        y += spacing
-
-
-def paint_hazard(p, rect, a=st.INK, b=st.ACCENT, width=6):
-    p.save()
-    p.setClipRect(rect)
-    p.fillRect(rect, b)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(a)
-    x = rect.left() - rect.height()
-    while x < rect.right() + rect.height():
-        poly = QPolygonF([QPointF(x, rect.bottom() + 1), QPointF(x + width, rect.bottom() + 1),
-                          QPointF(x + width + rect.height(), rect.top() - 1), QPointF(x + rect.height(), rect.top() - 1)])
-        p.drawPolygon(poly)
-        x += width * 2
-    p.restore()
-
-
-def paint_gradient_bar(p, rect, colors=st.HUD_GRADIENT, vertical=False):
-    grad = QLinearGradient(rect.topLeft(), rect.bottomLeft() if vertical else rect.topRight())
-    for i, c in enumerate(colors):
-        grad.setColorAt(i / max(1, len(colors) - 1), QColor(c))
-    p.fillRect(rect, grad)
-
-
-def bracket(text):
-    return f"[ {text} ]"
-
-
 class ChamferPanel(QWidget):
     """兼容原类名的圆角玻璃卡片：半透明白底、浅绿细边，无切角。"""
 
@@ -80,32 +28,6 @@ class ChamferPanel(QWidget):
         p.setBrush(QColor(255, 255, 255, 218) if not self.dark else QColor(247, 252, 249, 222))
         p.setPen(QPen(QColor("#DCEAE2"), 1))
         p.drawRoundedRect(r, 16, 16)
-        p.end()
-
-
-class HazardStripe(QWidget):
-    def __init__(self, height=4, parent=None, a=st.ACCENT, b=st.ACCENT_2, width=6):
-        super().__init__(parent)
-        self.a, self.b = a, b
-        self.setFixedHeight(height)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_gradient_bar(p, self.rect(), [self.a.name(), self.b.name()])
-        p.end()
-
-
-class GradientBar(QWidget):
-    def __init__(self, height=3, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(height)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        paint_gradient_bar(p, self.rect())
         p.end()
 
 
@@ -306,10 +228,6 @@ class RibbonTabs(QWidget):
             p.drawLine(QPointF(cx - 3, cy - 7.5), QPointF(cx + 3, cy - 7.5))
             p.drawLine(QPointF(cx - 3.5, cy - 1), QPointF(cx + 3.5, cy - 1))
             p.drawLine(QPointF(cx - 3.5, cy + 3), QPointF(cx + 1.5, cy + 3))
-        elif key == "customers":
-            p.drawRoundedRect(QRectF(cx - 7, cy - 6, 14, 12.5), 2.5, 2.5)
-            p.drawLine(QPointF(cx - 3.5, cy - 1.8), QPointF(cx + 3.5, cy - 1.8))
-            p.drawLine(QPointF(cx - 3.5, cy + 2), QPointF(cx + 1.5, cy + 2))
         elif key == "calendar":
             p.drawRoundedRect(QRectF(cx - 7, cy - 5.5, 14, 12), 2.5, 2.5)
             p.drawLine(QPointF(cx - 7, cy - 1.5), QPointF(cx + 7, cy - 1.5))
@@ -328,34 +246,6 @@ class RibbonTabs(QWidget):
                 p.drawEllipse(QPointF(cx + kx, cy + dy), 2.1, 2.1)
                 p.setBrush(Qt.BrushStyle.NoBrush)
         p.restore()
-
-    def _icon_of(self, key):
-        return next(ic for k, _t, ic in self.items if k == key)
-
-
-class OutlineText(QWidget):
-    def __init__(self, text, color=st.INK, size=64, parent=None, align=Qt.AlignmentFlag.AlignRight):
-        super().__init__(parent)
-        self.text, self.color, self.size, self.align = text, QColor(color), size, align
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-
-    def set_text(self, text):
-        self.text = text
-        self.update()
-
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = QPainterPath()
-        f = st.font(self.size, display=True)
-        fm = QFontMetrics(f)
-        x = self.width() - fm.horizontalAdvance(self.text) - 4 if self.align & Qt.AlignmentFlag.AlignRight else 4
-        path.addText(x, self.height() - 6, f, self.text)
-        p.setPen(QPen(self.color, 1.2))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
-        p.end()
-
 
 class SpeechBubble(QWidget):
     """柔白圆角对话气泡：左上角绿色小胶囊标签。"""

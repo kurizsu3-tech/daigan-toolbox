@@ -3,7 +3,7 @@ import os
 
 APP_NAME = "代肝工具箱"
 APP_SLUG = "daigan-toolbox"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
 
@@ -28,23 +28,36 @@ HOTKEY_LABELS = {
     "video_forward": "网页视频：前进（步长可设）",
 }
 DEFAULT_HOTKEYS = {
-    "toggle_overlay": "Ctrl+Alt+Shift+D",
-    "toggle_clickthrough": "Ctrl+Alt+Shift+M",
-    "next_step": "Ctrl+Alt+Enter",
-    "shot_first": "Ctrl+Alt+2",
-    "toggle_pause": "Ctrl+Alt+Space",
-    "shot_mid": "Ctrl+Alt+3",
-    "shot_last": "Ctrl+Alt+4",
-    "shot_any": "Ctrl+Alt+1",
-    "finish": "Ctrl+Alt+0",
-    "video_toggle": "Ctrl+Alt+Shift+K",
-    "video_back": "Ctrl+Alt+Shift+J",
-    "video_forward": "Ctrl+Alt+Shift+L",
+    # 游戏中高频操作：Alt + 单键，左手拇指 + 一指即可，避开 Alt+Enter（全屏）和 Alt+Space（系统菜单）
+    "next_step": "Alt+Q",             # 推进上号 / 首图 / 计时 / 尾图
+    "toggle_pause": "Alt+S",          # S = Stop，紧急暂停 / 继续
+    "shot_first": "Alt+1",            # 首图 → 过程 → 尾图按数字顺序排
+    "shot_mid": "Alt+2",
+    "shot_last": "Alt+3",
+    "shot_any": "Alt+4",              # 随时截图
+    "toggle_clickthrough": "Alt+M",   # M = Mouse，穿透开 / 关必须随时能按回
+    "toggle_overlay": "Alt+H",          # H = Hide，老板键式快速显隐（可逆操作一律两键）
+    # 唯一不可轻易撤销的操作保留三键，防误触直接结算
+    "finish": "Ctrl+Alt+Enter",
+    # 后台视频：J / K / L 相邻一排，倒退 / 暂停 / 快进右手位置固定
+    "video_back": "Alt+J",
+    "video_toggle": "Alt+K",
+    "video_forward": "Alt+L",
 }
-# 旧版本用过的默认热键（这台机器上被别的软件占着）。存的还是旧默认 = 用户没改过，升级时自动换成新默认。
+# 历史版本默认热键：存储值仍等于旧默认时自动升级；用户自己改过的组合不在列表里，保持不变。
 LEGACY_HOTKEYS = {
-    "toggle_overlay": ("Ctrl+Alt+D",),
-    "toggle_clickthrough": ("Ctrl+Alt+P", "Ctrl+Alt+Shift+P"),
+    "toggle_overlay": ("Ctrl+Alt+Shift+D", "Ctrl+Alt+D"),
+    "toggle_clickthrough": ("Ctrl+Alt+Shift+M", "Ctrl+Alt+P", "Ctrl+Alt+Shift+P"),
+    "next_step": ("Ctrl+Alt+Enter",),
+    "shot_first": ("Ctrl+Alt+2",),
+    "toggle_pause": ("Ctrl+Alt+Space",),
+    "shot_mid": ("Ctrl+Alt+3",),
+    "shot_last": ("Ctrl+Alt+4",),
+    "shot_any": ("Ctrl+Alt+1",),
+    "finish": ("Ctrl+Alt+0",),
+    "video_toggle": ("Ctrl+Alt+Shift+K",),
+    "video_back": ("Ctrl+Alt+Shift+J",),
+    "video_forward": ("Ctrl+Alt+Shift+L",),
 }
 
 

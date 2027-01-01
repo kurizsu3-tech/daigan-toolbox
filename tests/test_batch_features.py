@@ -637,7 +637,8 @@ class TestV121Features(unittest.TestCase):
         dlg = WelcomeDialog(None, ctrl)
         all_text = "\n".join(l.text() for l in dlg.findChildren(QLabel))
         self.assertIn("网页视频", all_text)
-        self.assertIn("Ctrl+Alt+Shift+K", all_text)
+        from app.constants import DEFAULT_HOTKEYS
+        self.assertIn(DEFAULT_HOTKEYS["video_toggle"], all_text)
         self.assertIn("穿透", all_text)
         dlg.close()
 

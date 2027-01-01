@@ -449,7 +449,6 @@ class RegionSelector(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(st.ACCENT, 2))
             p.drawRect(r.adjusted(0, 0, -1, -1))
-            self._draw_handles(p, r)
             self._draw_size_tag(p, r)
 
         if self._in_widget and not self._done and self._tool == "select" \
@@ -457,16 +456,6 @@ class RegionSelector(QWidget):
                 and not self._tool_bar.geometry().contains(self._cursor):
             self._draw_loupe(p)
         p.end()
-
-    def _draw_handles(self, p, r):
-        half = 3
-        pts = [r.topLeft(), QPoint(r.right(), r.top()), r.bottomLeft(), r.bottomRight(),
-               QPoint(r.center().x(), r.top()), QPoint(r.center().x(), r.bottom()),
-               QPoint(r.left(), r.center().y()), QPoint(r.right(), r.center().y())]
-        p.setPen(QPen(st.ACCENT, 1))
-        p.setBrush(QColor("#FFFFFF"))
-        for c in pts:
-            p.drawRect(QRect(c.x() - half, c.y() - half, half * 2, half * 2))
 
     def _draw_size_tag(self, p, r):
         text = f"{r.width()} × {r.height()}"

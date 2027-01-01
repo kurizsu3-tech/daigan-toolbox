@@ -1,25 +1,5 @@
 """托盘图标与通知气泡。"""
-from PySide6.QtCore import QPoint, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
-
-
-def make_icon():
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    path = QPainterPath()
-    path.addRoundedRect(QRectF(2, 2, 60, 60), 16, 16)
-    p.fillPath(path, QColor("#43A57D"))
-    f = QFont("Microsoft YaHei UI")
-    f.setPixelSize(38)
-    f.setBold(True)
-    p.setFont(f)
-    p.setPen(QColor("#ffffff"))
-    p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "肝")
-    p.end()
-    return QIcon(pm)
 
 
 class Tray(QSystemTrayIcon):

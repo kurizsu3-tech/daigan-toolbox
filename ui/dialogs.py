@@ -151,7 +151,7 @@ class ItemDialog(QDialog):
         form.addRow("图标", self.icon)
         form.addRow("备注", self.note)
         v.addLayout(form)
-        self.sync = QCheckBox("同时更新总表里的这个客户（以后每天都用新属性）")
+        self.sync = QCheckBox("同时更新客户表里的这个客户（以后每天都用新属性）")
         self.sync.setVisible(item.get("type") == "daily" and bool(item.get("source_id")))
         v.addWidget(self.sync)
         self.amount_hint = QLabel("修改预计用时会立刻反映到「预计完成时间」；本单金额用于任务表的收入统计。")
@@ -431,11 +431,18 @@ def ask_minutes(parent, title, current=None, allow_none=True):
 
 
 class TempTaskDialog(QDialog):
-    def __init__(self, parent, games):
+    def __init__(self, parent, games, quick=False, defaults=None, customers=None):
         super().__init__(parent)
-        self.setWindowTitle("加一个临时代肝任务")
+        self.defaults = defaults or {}
+        self.customers = customers or []
+        self.setWindowTitle("快速新增任务" if quick else "加一个临时代肝任务")
+        self.setMinimumWidth(420)
         v = QVBoxLayout(self)
-        v.addWidget(_title("临时代肝任务"))
+        v.addWidget(_title("快速任务（自动补齐）" if quick else "临时代肝任务"))
+        self.quick = QCheckBox("标记为快速任务，并自动补齐客户、游戏、代肝内容")
+        self.quick.setChecked(bool(quick))
+        self.quick.setToolTip("默认沿用同名客户或最近一次任务的客户、游戏、内容和预计用时，填入后仍可修改")
+        v.addWidget(self.quick)
         form = QFormLayout()
         self.name = QLineEdit()
         self.game = QComboBox()
@@ -447,25 +454,58 @@ class TempTaskDialog(QDialog):
         self.icon = IconField(assets.TEMP_ICON, default_text="临时任务的固定图标")
         self.game.lineEdit().returnPressed.connect(self.accept)
         self.content.returnPressed.connect(self.accept)
+        self.name.editingFinished.connect(self._fill_from_name)
+        self.quick.toggled.connect(self._on_quick_toggled)
         form.addRow("客户 / 老板", self.name)
         form.addRow("游戏", self.game)
-        form.addRow("内容", self.content)
+        form.addRow("代肝内容", self.content)
         form.addRow("预计用时", self.est)
         form.addRow("图标", self.icon)
         v.addLayout(form)
-        v.addWidget(QLabel("临时任务当天没做完会自动顺延到次日。"))
+        if quick:
+            self._fill_defaults(force=True)
+        hint = QLabel("勾选快速任务会自动填齐三项信息；任务会标为「快速任务」，当天没做完仍会顺延到次日。")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
         buttons = ok_cancel()
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         v.addWidget(buttons)
 
+    def _on_quick_toggled(self, _checked):
+        self._fill_defaults()
+        self._fill_from_name()
+
+    def _fill_from_name(self):
+        if not self.quick.isChecked():
+            return
+        name = self.name.text().strip().casefold()
+        c = next((x for x in self.customers if x.get("name", "").casefold() == name), None)
+        if c:
+            self.game.setCurrentText(c.get("game") or self.game.currentText())
+            self.content.setText(c.get("content") or self.content.text())
+
+    def _fill_defaults(self, force=False):
+        if not self.quick.isChecked():
+            return
+        d = self.defaults
+        if force or not self.name.text().strip():
+            self.name.setText(d.get("name") or "")
+        if force or not self.game.currentText().strip():
+            self.game.setCurrentText(d.get("game") or "")
+        if force or not self.content.text().strip():
+            self.content.setText(d.get("content") or "")
+        if d.get("est_minutes") and (force or not self.est.value()):
+            self.est.setValue(int(d["est_minutes"]))
+
     def values(self):
         return (self.name.text().strip(), self.game.currentText().strip(), self.content.text().strip(),
-                self.est.value() or None, self.icon.icon())
+                self.est.value() or None, self.icon.icon(), self.quick.isChecked())
 
     @staticmethod
-    def create(parent, games):
-        dlg = TempTaskDialog(parent, games)
+    def create(parent, games, quick=False, defaults=None, customers=None):
+        dlg = TempTaskDialog(parent, games, quick=quick, defaults=defaults, customers=customers)
         if exec_dialog(dlg) == QDialog.DialogCode.Accepted:
             return dlg.values()
         return None

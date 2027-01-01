@@ -8,12 +8,12 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, QGridLayout,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy,
-                               QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QTableWidget, QTableWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from app import capture, scheduler as S, timefmt
 from app.constants import KIND_FIRST, KIND_LAST
 from . import style as st
-from .dialogs import (CopyPlanDialog, CustomerDialog, ItemDialog, SegmentsDialog, TempTaskDialog, ask_choice,
+from .dialogs import (CustomerDialog, ItemDialog, SegmentsDialog, TempTaskDialog, ask_choice,
                       ask_date, ask_form, ask_minutes, ask_task_delete, parse_amount_text)
 from . import assets
 from .plan_list import PlanList
@@ -40,6 +40,12 @@ GAME_TAG_COLORS = [
 def game_tag_colors(game):
     idx = zlib.crc32((game or "未知").encode("utf-8")) % len(GAME_TAG_COLORS)
     return GAME_TAG_COLORS[idx]
+
+
+def task_type_text(task):
+    if task.get("is_quick"):
+        return "快速任务"
+    return "日常" if task.get("type") == "daily" else "临时"
 
 
 def _muted(text=""):
@@ -110,7 +116,11 @@ class PlanView(Page):
         today_btn = _btn("回到今天", flat=True)
         today_btn.clicked.connect(lambda: self.set_date(self.ctrl.today()))
         self.summary = _muted()
-        self.add_btn = _btn("临时任务", "accent", icon="plus")
+        self.folder_btn = _btn("日期文件夹", flat=True, icon="open_file_folder")
+        self.folder_btn.setToolTip("打开这一天的总文件夹（内含每个任务的独立文件夹）")
+        self.folder_btn.clicked.connect(self.open_day_folder)
+        self.add_btn = _btn("新增任务", "accent", icon="plus")
+        self.add_btn.setToolTip("新增任务，可在弹窗中勾选快速任务自动补齐")
         self.add_btn.clicked.connect(self.add_temp)
         bar.addWidget(prev)
         bar.addWidget(self.date_lab)
@@ -119,49 +129,18 @@ class PlanView(Page):
         bar.addStretch(1)
         bar.addWidget(self.summary)
         bar.addSpacing(6)
+        bar.addWidget(self.folder_btn)
         bar.addWidget(self.add_btn)
         v.addLayout(bar)
 
         self.list = PlanList(ctrl, self, compact=False)
-        self.list.setToolTip("拖动排序 · 双击开始 · 点右侧方框勾选完成 · 右键更多操作")
+        self.list.setToolTip("双击开始 · 点右侧方框完成 · 拖动排序 · 右键更多操作（Ctrl/Shift 可多选）")
         self.list.moveRequested.connect(lambda s, d: ctrl.move_item(self.view_date, s, d))
         self.list.startRequested.connect(self.start)
         self.list.editRequested.connect(self.edit_item)
         self.list.estRequested.connect(self.edit_est)
         self.list.doneToggled.connect(self.toggle_done)
         v.addWidget(self.list, 1)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.start_a = _btn("开始 / 继续代练", "accent", icon="play_button")
-        self.edit_a = _btn("修改属性", flat=True, icon="pencil")
-        self.more_btn = _btn("更多")
-        self.more_menu = QMenu(self.more_btn)
-        self.done_a = self.more_menu.addAction("标记完成", self.toggle_done)
-        self.skip_a = self.more_menu.addAction("跳过 / 取消跳过", self.skip)
-        self.more_menu.addAction("改预计用时…", lambda: self.edit_est())
-        self.reuse_a = self.more_menu.addAction("复用其它日期的未完成计划…", self.reuse_plan)
-        self.sort_menu = self.more_menu.addMenu("排序任务列表")
-        for mode, label in self.ctrl.PLAN_SORT_MODES:
-            self.sort_menu.addAction(label, lambda _c=False, m=mode: self.ctrl.sort_plan(self.view_date, m))
-        self.more_menu.addSeparator()
-        self.del_a = self.more_menu.addAction("从计划中删除", self.remove)
-        self.more_btn.setMenu(self.more_menu)
-        self.batch_del_btn = _btn("批量删除", flat=True, icon="cross_mark")
-        self.batch_del_btn.setToolTip("按住 Ctrl 或 Shift 多选临时任务后同步删除（日常任务请到总表管理）")
-        self.batch_del_btn.clicked.connect(self.remove_selected_batch)
-        self.list.itemSelectionChanged.connect(self._sync_batch_btn)
-        self.start_a.clicked.connect(lambda: self.start())
-        self.edit_a.clicked.connect(lambda: self.edit_item())
-        self.hint = _muted("双击开始 · Ctrl/Shift 多选 · 右键更多")
-        for b in (self.start_a, self.edit_a, self.batch_del_btn, self.more_btn):
-            actions.addWidget(b)
-        actions.addSpacing(4)
-        actions.addWidget(self.hint)
-        actions.addStretch(1)
-        self.day_state_lab = _muted()
-        actions.addWidget(self.day_state_lab)
-        v.addLayout(actions)
 
     # ---- 日期 ----
     def set_date(self, d):
@@ -179,65 +158,37 @@ class PlanView(Page):
         key = self.view_date.isoformat()
         return self.ctrl.store.data["plans"].get(key) or {"date": key, "items": []}
 
-    def _selected(self):
-        d = self.list.data_at(self.list.currentRow())
-        return d["id"] if d else None
-
     def refresh(self):
         is_today = self.view_date == self.ctrl.today()
         plan = self._plan()
         if is_today:
             suffix = ""
         elif self.view_date > self.ctrl.today():
-            suffix = "（未来预览，按总表实时推算，只读）"
+            suffix = "（未来预览，按客户表实时推算）"
         else:
             suffix = "（历史，只读）"
         self.date_lab.setText(f"{self.view_date:%Y-%m-%d} 周{_weekday(self.view_date)}" + suffix)
-        self.hint.setText("双击开始 · 拖动或右键排序 · Ctrl/Shift 多选" if is_today else
-                          ("未来预览 · 到当天自动生效" if self.view_date > self.ctrl.today()
-                           else "历史计划 · 只读"))
-        for w in (self.add_btn, self.start_a, self.edit_a, self.skip_a, self.done_a, self.del_a, self.reuse_a,
-                  self.batch_del_btn, self.sort_menu):
-            w.setEnabled(is_today)
-        self._sync_batch_btn()
+        self.add_btn.setEnabled(is_today)
         self.list.set_read_only(not is_today)
         self.list.reload(plan)
         items = plan["items"]
         done = sum(1 for it in items if it["status"] == "done")
         self.summary.setText(f"共 {len(items)} 项 · 已完成 {done}")
-        st_ = S.day_state(plan)
-        if not st_:
-            self.day_state_lab.setText("当天没有日常任务，日历不打勾")
-        elif st_["complete"]:
-            self.day_state_lab.setText("日历：✓ 日常全部完成" + (f"（跳过 {st_['skip']}）" if st_["skip"] else ""))
-        else:
-            self.day_state_lab.setText(f"日历：日常 {st_['done']}/{st_['total']}" + (f"（跳过 {st_['skip']}）" if st_["skip"] else ""))
 
     # ---- 操作 ----
     def start(self, item_id=None):
         if self.view_date != self.ctrl.today():
             return
-        item_id = item_id or self._selected()
         if item_id:
             self.ctrl.start_task(self.view_date, item_id)
 
-    def skip(self):
-        if self.view_date != self.ctrl.today():
-            return
-        item_id = self._selected()
-        if item_id:
-            self.ctrl.toggle_skip(self.view_date, item_id)
-
     def edit_item(self, item_id=None):
-        if self.view_date != self.ctrl.today():
+        if self.view_date != self.ctrl.today() or not item_id:
             return
-        edit_item_dialog(self, self.ctrl, item_id or self._selected(), self.view_date)
+        edit_item_dialog(self, self.ctrl, item_id, self.view_date)
 
     def edit_est(self, item_id=None):
-        if self.view_date != self.ctrl.today():
-            return
-        item_id = item_id or self._selected()
-        if not item_id:
+        if self.view_date != self.ctrl.today() or not item_id:
             return
         _, it = self.ctrl.store.plan_item(self.view_date.isoformat(), item_id)
         if not it:
@@ -249,54 +200,57 @@ class PlanView(Page):
     def toggle_done(self, item_id=None):
         if self.view_date != self.ctrl.today():
             return
-        item_id = item_id or self._selected()
         if item_id:
             self.ctrl.toggle_done(self.view_date, item_id)
-
-    def remove(self):
-        if self.view_date != self.ctrl.today():
-            return
-        item_id = self._selected()
-        if item_id and self.ctrl.remove_item(self.view_date, item_id):
-            self.list.setCurrentRow(-1)
-
-    def _sync_batch_btn(self):
-        n = len(self.list.selected_item_ids()) if hasattr(self, "list") else 0
-        self.batch_del_btn.setText(f"批量删除（{n}）" if n else "批量删除")
-        if hasattr(self, "del_a"):
-            cur = self.list.data_at(self.list.currentRow())
-            self.del_a.setEnabled(self.view_date == self.ctrl.today()
-                                  and not (cur and cur.get("type") == "daily"))
-
-    def remove_selected_batch(self):
-        if self.view_date != self.ctrl.today():
-            return
-        if not self.list.selected_item_ids():
-            self.ctrl.toast.emit("info", "先在列表里按住 Ctrl 或 Shift 多选任务，再点「批量删除」")
-            return
-        self.list.remove_selected(self)
 
     def add_temp(self):
         if self.view_date != self.ctrl.today():
             return
         add_temp_for(self, self.ctrl, self.view_date)
 
-    def reuse_plan(self):
-        values = CopyPlanDialog.run(self, self.view_date - dt.timedelta(days=1), self.view_date)
-        if values:
-            self.ctrl.copy_plan_items(*values)
+    def open_day_folder(self):
+        try:
+            folder = self.ctrl.ensure_day_folder(self.view_date)
+            capture.open_path(folder)
+        except OSError as e:
+            self.ctrl.toast.emit("warn", f"打开日期文件夹失败：{e}")
 
 
-def add_temp_for(parent, ctrl, d):
-    """给某一天加临时任务（当日计划页和日历共用）。过去的日期不允许。"""
+def add_temp_for(parent, ctrl, d, quick=False):
+    """给某一天加临时 / 快速任务（当日计划页和日历共用）。过去的日期不允许。"""
     if d < ctrl.today():
         ctrl.toast.emit("warn", "不能给过去的日期加任务")
         return
-    values = TempTaskDialog.create(parent, ctrl.store.games())
+    values = TempTaskDialog.create(parent, ctrl.store.games(), quick=quick,
+                                   defaults=ctrl.quick_defaults(), customers=ctrl.data.get("customers", []))
     if values and values[0]:
         ctrl.add_temp(d, *values)
     elif values:
         ctrl.toast.emit("warn", "客户 / 老板 不能为空")
+
+
+class TaskCenterView(Page):
+    """任务表与客户表的统一入口，内部用两个分页切换。"""
+
+    def __init__(self, ctrl, tasks_view, customers_view):
+        super().__init__(ctrl)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(tasks_view, "任务表")
+        self.tabs.addTab(customers_view, "客户表")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        v.addWidget(self.tabs)
+
+    def _tab_changed(self, _index):
+        w = self.tabs.currentWidget()
+        if hasattr(w, "refresh"):
+            w.refresh()
+
+    def refresh(self):
+        w = self.tabs.currentWidget()
+        if hasattr(w, "refresh"):
+            w.refresh()
 
 
 # ---------------------------------------------------------------- 总表
@@ -316,7 +270,8 @@ class CustomersView(Page):
         self.game_filter.setMinimumWidth(130)
         self.game_filter.currentTextChanged.connect(lambda _t: self.reload())
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索客户 / 内容 / 备注")
+        self.search.setPlaceholderText("搜索客户或内容")
+        self.search.setToolTip("搜索客户、内容、备注或联系方式")
         self.search.setClearButtonEnabled(True)
         self.search.setMaximumWidth(220)
         self.search.textChanged.connect(lambda _t: self.reload())
@@ -336,7 +291,7 @@ class CustomersView(Page):
         self.tree.itemDoubleClicked.connect(lambda item, _c: self.edit(item.data(0, Qt.ItemDataRole.UserRole)))
         hdr = self.tree.header()
         hdr.setStretchLastSection(False)
-        for col, w in ((0, 150), (1, 180), (2, 160), (3, 64), (4, 84), (5, 80), (6, 100)):
+        for col, w in ((0, 140), (1, 165), (2, 150), (3, 92), (4, 80), (5, 108), (6, 96)):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             hdr.resizeSection(col, w)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)       # 备注
@@ -469,7 +424,7 @@ class DayCell(QFrame):
         self.lines.setWordWrap(True)
         self.lines.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         v.addWidget(self.lines, 1)
-        self.setToolTip("单击选中 · 双击加临时任务 · 右键更多")
+        self.setToolTip("单击选中 · 双击新增任务（可勾选快速任务） · 右键更多")
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.RightButton:
@@ -485,7 +440,7 @@ class DayCell(QFrame):
         if state is None:
             text, color = "", st.MUTED
         elif state["complete"]:
-            text, color = "✓", st.GREEN
+            text, color = "√", st.GREEN
         else:
             text, color = f"{state['done']}/{state['total']}", st.AMBER
         self.badge.setText(text)
@@ -515,7 +470,7 @@ class CalendarView(Page):
         bar.addWidget(self.title)
         bar.addWidget(nxt)
         bar.addStretch(1)
-        legend = _muted("✓ 当天日常全部完成   2/5 日常完成进度   灰色 = 非本月（未来日期按总表实时推算）")
+        legend = _muted("√ 日常全部完成   2/5 日常进度   双击新增任务（未来按客户表推算）")
         bar.addWidget(legend)
         v.addLayout(bar)
 
@@ -544,7 +499,7 @@ class CalendarView(Page):
         bottom = QHBoxLayout()
         self.sel_lab = QLabel()
         self.sel_lab.setStyleSheet("font-weight: 600;")
-        self.add_btn = _btn("给这一天加临时任务", "accent", icon="plus")
+        self.add_btn = _btn("新增任务", "accent", icon="plus")
         self.add_btn.clicked.connect(self.add_temp)
         open_btn = _btn("在「当日计划」里查看", flat=True)
         open_btn.clicked.connect(self.open_in_plan)
@@ -553,6 +508,7 @@ class CalendarView(Page):
         bottom.addWidget(self.add_btn)
         bottom.addWidget(open_btn)
         v.addLayout(bottom)
+        self.refresh()
 
     def shift(self, n):
         m = self.month.month + n
@@ -584,7 +540,7 @@ class CalendarView(Page):
         self._select(cell)
         d = self._date_of(cell)
         menu = QMenu(self)
-        a = menu.addAction("加临时任务…", lambda: add_temp_for(self, self.ctrl, d))
+        a = menu.addAction("新增任务…", lambda: add_temp_for(self, self.ctrl, d))
         a.setEnabled(d >= self.ctrl.today())
         menu.addAction("在「当日计划」里查看", lambda: self.open_in_plan())
         exec_menu(menu, cell.mapToGlobal(cell.rect().center()))
@@ -617,7 +573,7 @@ class CalendarView(Page):
             names = []
             if plan and in_month:
                 for it in plan["items"][:4]:
-                    mark = {"done": "✓", "skip": "–", "inprogress": "▶", "aborted": "×"}.get(it["status"], "○")
+                    mark = {"done": "√", "skip": "–", "inprogress": "●", "aborted": "×"}.get(it["status"], "○")
                     names.append(f"{mark} {it['name']}")
                 if len(plan["items"]) > 4:
                     names.append(f"… 还有 {len(plan['items']) - 4} 项")
@@ -629,7 +585,7 @@ class CalendarView(Page):
 # ---------------------------------------------------------------- 任务表
 class TasksView(Page):
     """每行一个任务。双击大部分单元格可以改；最左边勾选框直接标完成 / 取消完成。"""
-    COLS = ["✓", "日期", "客户", "游戏 · 内容", "类型", "时间", "有效用时", "金额", "状态", "首图", "尾图", "录像", "备注"]
+    COLS = ["完", "日期", "客户", "游戏 · 内容", "类型", "时间", "有效用时", "金额", "状态", "首图", "尾图", "录像", "备注"]
     C_DONE, C_DATE, C_NAME, C_GC, C_TYPE, C_SPAN, C_MINS, C_AMOUNT, C_STATUS, C_FIRST, C_LAST, C_REC, C_NOTE = range(13)
     INLINE = (C_NAME, C_AMOUNT, C_NOTE)     # 直接在格子里改的文字列
 
@@ -647,9 +603,10 @@ class TasksView(Page):
         self.game = QComboBox()
         self.game.setMinimumWidth(120)
         self.type = QComboBox()
-        self.type.addItems(["全部类型", "日常", "临时"])
+        self.type.addItems(["全部类型", "日常", "临时", "快速任务"])
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索客户 / 内容")
+        self.search.setPlaceholderText("搜索客户/内容")
+        self.search.setToolTip("搜索客户、游戏内容或备注")
         self.search.setClearButtonEnabled(True)
         self.search.setMaximumWidth(200)
         for w in (self.month, self.game, self.type):
@@ -662,10 +619,18 @@ class TasksView(Page):
         bar.addWidget(self.type)
         bar.addWidget(self.search)
         bar.addStretch(1)
-        self.summary = _muted("双击格子可以修改")
-        bar.addWidget(self.summary)
         bar.addWidget(export)
         v.addLayout(bar)
+
+        actions = QHBoxLayout()
+        self.add_task_btn = _btn("新增任务", "accent", icon="plus")
+        self.add_task_btn.clicked.connect(self.add_task)
+        self.summary = _muted()
+        actions.addWidget(self.add_task_btn)
+        actions.addSpacing(8)
+        actions.addWidget(self.summary)
+        actions.addStretch(1)
+        v.addLayout(actions)
 
         self.table = QTableWidget()
         self.table.setColumnCount(len(self.COLS))
@@ -686,9 +651,9 @@ class TasksView(Page):
         hdr.sectionClicked.connect(self._on_header_sort)
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for col, w in ((self.C_DONE, 32), (self.C_DATE, 84), (self.C_NAME, 70), (self.C_GC, 176),
-                       (self.C_TYPE, 46), (self.C_SPAN, 96), (self.C_MINS, 74), (self.C_AMOUNT, 50),
-                       (self.C_STATUS, 50), (self.C_FIRST, 54), (self.C_LAST, 54), (self.C_REC, 44)):
+        for col, w in ((self.C_DONE, 34), (self.C_DATE, 90), (self.C_NAME, 58), (self.C_GC, 164),
+                       (self.C_TYPE, 78), (self.C_SPAN, 104), (self.C_MINS, 66), (self.C_AMOUNT, 48),
+                       (self.C_STATUS, 58), (self.C_FIRST, 54), (self.C_LAST, 54), (self.C_REC, 44)):
             hdr.resizeSection(col, w)
         hdr.setSectionResizeMode(self.C_NOTE, QHeaderView.ResizeMode.Stretch)    # 备注自适应剩余宽度
         v.addWidget(self.table, 1)
@@ -725,7 +690,9 @@ class TasksView(Page):
                 continue
             if ty == "日常" and t["type"] != "daily":
                 continue
-            if ty == "临时" and t["type"] != "temp":
+            if ty == "临时" and (t["type"] != "temp" or t.get("is_quick")):
+                continue
+            if ty == "快速任务" and not t.get("is_quick"):
                 continue
             if q and q not in f"{t['name']} {t['content']} {t.get('note', '')}".lower():
                 continue
@@ -755,7 +722,7 @@ class TasksView(Page):
         if col == C.C_GC:
             return (t.get("game") or "", t.get("content") or "")
         if col == C.C_TYPE:
-            return t.get("type") or ""
+            return task_type_text(t)
         if col == C.C_SPAN:
             return (t.get("segments") or [[t.get("created_at", "")]])[0][0]
         if col == C.C_MINS:
@@ -791,13 +758,13 @@ class TasksView(Page):
             self._text(r, self.C_NAME, t["name"], None, editable=True)
             self._text(r, self.C_GC, "", None, tip=f"{t.get('game') or ''} · {t.get('content') or ''}")
             self.table.setCellWidget(r, self.C_GC, self._game_cell(t))
-            self._text(r, self.C_TYPE, "日常" if t["type"] == "daily" else "临时", st.MUTED)
+            self._text(r, self.C_TYPE, task_type_text(t), st.ACCENT_DK if t.get("is_quick") else st.MUTED)
             span = self._text(r, self.C_SPAN, main, st.MUTED)
             span.setToolTip(f"{main} {sub}".strip() or "双击填写时间")
             self._text(r, self.C_MINS, timefmt.fmt_minutes(mins), st.MUTED,
                        tip="由「时间」列算出，改时间就会变")
             self._text(r, self.C_AMOUNT, f"{t['amount']:g}" if t.get("amount") is not None else "", None,
-                       editable=True, tip="双击填写本单金额（元），会自动汇总到下方收入统计")
+                       editable=True, tip="双击填写本单金额（元），会自动汇总到上方统计")
             self._text(r, self.C_STATUS, STATUS_TEXT.get(t["status"], t["status"]), st.RED if aborted else (
                 st.GREEN if t["status"] == "done" else (st.MUTED if t["status"] in ("todo", "skip") else st.ACCENT_DK)))
             for col in (self.C_FIRST, self.C_LAST, self.C_REC):
@@ -904,9 +871,12 @@ class TasksView(Page):
             if values:
                 self.ctrl.update_task(t["id"], game=values["游戏"], content=values["内容"])
         elif c == self.C_TYPE:
-            v = ask_choice(self, "修改类型", "类型", ["日常", "临时"], "日常" if t["type"] == "daily" else "临时")
-            if v:
-                self.ctrl.update_task(t["id"], type="daily" if v == "日常" else "temp")
+            cur = task_type_text(t)
+            v = ask_choice(self, "修改类型", "类型", ["日常", "临时", "快速任务"], cur)
+            if v == "快速任务":
+                self.ctrl.update_task(t["id"], type="temp", is_quick=True)
+            elif v:
+                self.ctrl.update_task(t["id"], type="daily" if v == "日常" else "temp", is_quick=False)
         elif c == self.C_SPAN:
             segs = SegmentsDialog.edit(self, t)
             if segs is not None:
@@ -961,6 +931,7 @@ class TasksView(Page):
         menu = QMenu(self)
         menu.addAction("修改属性…", lambda: self.edit_attrs(t))
         menu.addSeparator()
+        menu.addAction("打开日期文件夹", lambda: self.open_task_day_folder(t))
         a = menu.addAction("打开任务文件夹")
         a.setEnabled(bool(folder) and os.path.isdir(folder))
         a.triggered.connect(lambda: capture.open_path(folder))
@@ -980,6 +951,15 @@ class TasksView(Page):
         menu.addSeparator()
         menu.addAction("删除任务记录…", lambda: self.delete_task(t))
         return menu
+
+    def add_task(self):
+        add_temp_for(self, self.ctrl, self.ctrl.today())
+
+    def open_task_day_folder(self, t):
+        try:
+            capture.open_path(self.ctrl.ensure_day_folder(t["date"]))
+        except OSError as e:
+            self.ctrl.toast.emit("warn", f"打开日期文件夹失败：{e}")
 
     def delete_task(self, t):
         ans = ask_task_delete(self, t)
@@ -1004,12 +984,12 @@ class TasksView(Page):
         h.setSpacing(4)
         n1, n2 = len([s for s in t["shots"] if s["kind"] == KIND_FIRST]), len([s for s in t["shots"] if s["kind"] == KIND_LAST])
         if col == self.C_FIRST:
-            b = _btn(f"首图 ({n1})" if n1 else "—", flat=True)
+            b = _btn(f"{n1} 张" if n1 else "—", flat=True)
             b.setEnabled(n1 > 0)
             b.clicked.connect(lambda: self._open_merged(t, "merged_first", KIND_FIRST))
             h.addWidget(b)
         elif col == self.C_LAST:
-            b = _btn(f"尾图 ({n2})" if n2 else "—", flat=True)
+            b = _btn(f"{n2} 张" if n2 else "—", flat=True)
             b.setEnabled(n2 > 0)
             b.clicked.connect(lambda: self._open_merged(t, "merged_last", KIND_LAST))
             h.addWidget(b)
@@ -1048,7 +1028,7 @@ class TasksView(Page):
             w.writerow(["日期", "客户", "游戏", "内容", "类型", "时间", "有效用时(分)", "本单金额(元)", "状态", "录像", "备注", "文件夹"])
             for t in rows:
                 main, sub = timefmt.format_segments(t["segments"])
-                w.writerow([t["date"], t["name"], t["game"], t["content"], "日常" if t["type"] == "daily" else "临时",
+                w.writerow([t["date"], t["name"], t["game"], t["content"], task_type_text(t),
                             f"{main} {sub}".strip(), timefmt.seg_seconds(t["segments"]) // 60,
                             t.get("amount") if t.get("amount") is not None else "",
                             STATUS_TEXT.get(t["status"], t["status"]),

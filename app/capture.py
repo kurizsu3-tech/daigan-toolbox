@@ -270,11 +270,6 @@ def copy_images_or_files(paths):
     return True
 
 
-def copy_image_or_image_file(path):
-    """合并图复制：存在合并文件时优先复制图片本体。"""
-    return copy_image(path)
-
-
 def open_path(path):
     """用系统默认方式打开文件或文件夹。"""
     return QDesktopServices.openUrl(QUrl.fromLocalFile(path))

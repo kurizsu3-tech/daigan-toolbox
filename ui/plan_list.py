@@ -174,7 +174,9 @@ class PlanDelegate(QStyledItemDelegate):
 
     def _tags(self, it):
         tags = []
-        if it["type"] == "temp":
+        if it.get("is_quick"):
+            tags.append(("快速任务", st.ACCENT_DK))
+        elif it["type"] == "temp":
             tags.append(("临时", st.ORANGE))
         if it.get("carried_from"):
             tags.append((f"顺延自{it['carried_from'][5:]}", st.AMBER))
@@ -354,7 +356,7 @@ class PlanList(QListWidget):
         temp_ids = [d["id"] for d in sel_items if d and d.get("type") == "temp"]
         daily_n = len(ids) - len(temp_ids)
         if not temp_ids:
-            self.ctrl.toast.emit("warn", "日常任务不能直接在当日计划里删除，请到「总表」停用或删除对应客户")
+            self.ctrl.toast.emit("warn", "日常任务不能直接在当日计划里删除，请到「客户表」停用或删除对应客户")
             return 0
         if len(ids) > 1:
             extra = f"\n（另有 {daily_n} 项日常任务不可在此删除，将自动跳过）" if daily_n else ""
@@ -406,6 +408,8 @@ class PlanList(QListWidget):
             menu.addAction("改预计用时…", lambda: self.estRequested.emit(d["id"]))
         menu.addAction("再来一单（复制一份到列表末尾）", lambda: self.ctrl.clone_item(day, d["id"]))
         menu.addAction("复制到明天", lambda: self.ctrl.clone_item(day, d["id"], day + dt.timedelta(days=1)))
+        if day == self.ctrl.today():
+            menu.addAction("复用其它日期的未完成计划…", self._reuse_plan)
         menu.addSeparator()
         sort_menu = menu.addMenu("排序任务列表")
         for mode, label in self.ctrl.PLAN_SORT_MODES:
@@ -420,6 +424,13 @@ class PlanList(QListWidget):
         if d.get("type") == "temp":
             menu.addAction("从今天的计划中删除", lambda: self.ctrl.remove_item(day, d["id"]))
         else:
-            tip = menu.addAction("日常任务请到「总表」停用或删除（不可在此直接删）")
+            tip = menu.addAction("日常任务请到「客户表（总表）」停用或删除（不可在此直接删）")
             tip.setEnabled(False)
         return menu
+
+    def _reuse_plan(self):
+        from .dialogs import CopyPlanDialog
+        day = self.day()
+        values = CopyPlanDialog.run(self, day - dt.timedelta(days=1), day)
+        if values:
+            self.ctrl.copy_plan_items(*values)

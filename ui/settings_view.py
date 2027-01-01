@@ -131,6 +131,7 @@ class SettingsView(QWidget):
 
         bg_form = QFormLayout()
         bg_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.bg_dim_title = QLabel("浅色遮罩（图片背景）")
         dim_row = QHBoxLayout()
         self.bg_dim = QSlider(Qt.Orientation.Horizontal)
         self.bg_dim.setRange(0, 60)
@@ -139,8 +140,9 @@ class SettingsView(QWidget):
         self.bg_dim.valueChanged.connect(self._on_bg_dim_changed)
         dim_row.addWidget(self.bg_dim, 1)
         dim_row.addWidget(self.bg_dim_label)
-        bg_form.addRow("浅色遮罩", dim_row)
+        bg_form.addRow(self.bg_dim_title, dim_row)
 
+        self.bg_blur_title = QLabel("背景模糊（图片背景）")
         blur_row = QHBoxLayout()
         self.bg_blur = QSlider(Qt.Orientation.Horizontal)
         self.bg_blur.setRange(0, 20)
@@ -149,9 +151,9 @@ class SettingsView(QWidget):
         self.bg_blur.valueChanged.connect(self._on_bg_blur_changed)
         blur_row.addWidget(self.bg_blur, 1)
         blur_row.addWidget(self.bg_blur_label)
-        bg_form.addRow("背景模糊", blur_row)
+        bg_form.addRow(self.bg_blur_title, blur_row)
         bgv.addLayout(bg_form)
-        bg_tip = QLabel("浅色遮罩越高背景越浅；调整会立即预览，点「保存设置」后长期生效。")
+        bg_tip = QLabel("遮罩与模糊只在图片背景（晨光绿意或自定义图片）下可调；调整立即预览，保存后生效。")
         bg_tip.setObjectName("muted")
         bg_tip.setWordWrap(True)
         bgv.addWidget(bg_tip)
@@ -195,6 +197,9 @@ class SettingsView(QWidget):
         self.motion_enabled = QCheckBox("启用界面与立绘动效（页面过渡、呼吸浮动、进度动画等）")
         self.motion_enabled.toggled.connect(self._emit_preview)
         mv.addWidget(self.motion_enabled)
+        self.reset_appearance_btn = QPushButton("恢复默认外观")
+        self.reset_appearance_btn.clicked.connect(self._reset_appearance)
+        mv.addWidget(self.reset_appearance_btn, 0, Qt.AlignmentFlag.AlignLeft)
         v.addWidget(motion_group)
         v.addStretch(1)
         self.settings_tabs.addTab(page, "外观")
@@ -308,7 +313,8 @@ class SettingsView(QWidget):
         vform.addRow("", self.video_keyboard_fallback)
         vgv.addLayout(vform)
         vtip = QLabel("原理：通过 Windows 系统媒体控制接口直接调浏览器视频，不需要把浏览器切到前台。\n"
-                      "默认热键：播放/暂停 Ctrl+Alt+Shift+K · 倒退 Ctrl+Alt+Shift+J · 前进 Ctrl+Alt+Shift+L（可在「热键」页修改）。")
+                      f"默认热键：播放/暂停 {DEFAULT_HOTKEYS['video_toggle']} · 倒退 {DEFAULT_HOTKEYS['video_back']} · "
+                      f"前进 {DEFAULT_HOTKEYS['video_forward']}（可在「热键」页修改）。")
         vtip.setObjectName("muted")
         vtip.setWordWrap(True)
         vgv.addWidget(vtip)
@@ -389,7 +395,7 @@ class SettingsView(QWidget):
         gv.addWidget(data_path)
         drow = QHBoxLayout()
         b1 = QPushButton("打开数据文件夹")
-        b1.clicked.connect(lambda: capture.open_path(DATA_DIR))
+        b1.clicked.connect(lambda: capture.open_path(os.path.dirname(self.ctrl.store.path)))
         b2 = QPushButton("备份数据文件…")
         b2.clicked.connect(self._backup)
         b3 = QPushButton("从备份恢复…")
@@ -403,6 +409,23 @@ class SettingsView(QWidget):
         demo_note.setObjectName("muted")
         demo_note.setWordWrap(True)
         gv.addWidget(demo_note)
+        weekly_note = QLabel("系统每周自动备份一份数据到 backups/weekly（保留最近 16 份）；操作日志按天保存，超过 7 天自动删除。")
+        weekly_note.setObjectName("muted")
+        weekly_note.setWordWrap(True)
+        gv.addWidget(weekly_note)
+        lrow = QHBoxLayout()
+        self.today_log_btn = QPushButton("查看今日日志")
+        self.today_log_btn.clicked.connect(self._open_today_log)
+        self.logs_dir_btn = QPushButton("打开日志目录")
+        self.logs_dir_btn.clicked.connect(self._open_logs_dir)
+        self.weekly_now_btn = QPushButton("立即周备份")
+        self.weekly_now_btn.clicked.connect(self._weekly_backup_now)
+        self.weekly_dir_btn = QPushButton("周备份目录")
+        self.weekly_dir_btn.clicked.connect(self._open_weekly_dir)
+        for b in (self.today_log_btn, self.logs_dir_btn, self.weekly_now_btn, self.weekly_dir_btn):
+            lrow.addWidget(b)
+        lrow.addStretch(1)
+        gv.addLayout(lrow)
         drow2 = QHBoxLayout()
         self.demo_btn = QPushButton("载入演示数据…")
         self.demo_btn.setToolTip("备份后换成整套演示客户、任务、截图和假录像，可再恢复演示前数据。")
@@ -428,9 +451,6 @@ class SettingsView(QWidget):
         self.settings_tabs.addTab(page, "通用与数据")
 
         bar = QHBoxLayout()
-        self.reset_appearance_btn = QPushButton("恢复默认外观")
-        self.reset_appearance_btn.clicked.connect(self._reset_appearance)
-        bar.addWidget(self.reset_appearance_btn)
         bar.addStretch(1)
         self.dirty_label = QLabel("● 有未保存的设置")
         self.dirty_label.setStyleSheet("color: #D97706; font-weight: 600;")
@@ -446,6 +466,8 @@ class SettingsView(QWidget):
         self._connect_dirty_signals()
         self.ctrl.settingsReloaded.connect(self.load)
         self.ctrl.videoSessionsFound.connect(self._fill_video_sessions)
+        if self.obs:
+            self.obs.stateChanged.connect(lambda _s: self.refresh())
 
     def select_tab(self, key):
         if key in TAB_KEYS:
@@ -576,6 +598,7 @@ class SettingsView(QWidget):
             "motion_enabled": self.motion_enabled.isChecked(),
         }
         self.ctrl.store.set_settings(values)
+        self.ctrl.log_operation("设置", "保存设置", "更新配置项：" + "、".join(sorted(values.keys())))
         try:
             set_autostart(self.autostart.isChecked())
         except OSError as e:
@@ -619,6 +642,9 @@ class SettingsView(QWidget):
         else:
             self.bg_image_label.setText("当前使用内置背景预设")
             self.bg_image_label.setToolTip("")
+        is_photo = (self.bg_combo.currentData() == "custom" and bool(self._bg_image)) or self.bg_combo.currentData() == "meadow"
+        self.bg_dim.setEnabled(is_photo)
+        self.bg_blur.setEnabled(is_photo)
 
     def _emit_preview(self, *_args):
         if self._loading:
@@ -856,7 +882,31 @@ class SettingsView(QWidget):
         if path:
             self.ctrl.flush_note()
             shutil.copyfile(store_path, path)
+            self.ctrl.log_operation("数据", "手动备份数据", path)
             self.ctrl.toast.emit("info", f"已备份到 {path}")
+
+    def _open_today_log(self):
+        path = self.ctrl.store.log_path(self.ctrl.today().isoformat())
+        if not os.path.isfile(path):
+            self.ctrl.toast.emit("info", "今天还没有操作日志")
+            return
+        capture.open_path(path)
+
+    def _open_logs_dir(self):
+        os.makedirs(self.ctrl.store.logs_dir, exist_ok=True)
+        capture.open_path(self.ctrl.store.logs_dir)
+
+    def _weekly_backup_now(self):
+        self.ctrl.flush_note()
+        self.ctrl.store.save()
+        path = self.ctrl.store.weekly_backup(force=True)
+        if path:
+            self.ctrl.log_operation("数据", "手动创建周备份", os.path.basename(path))
+            self.ctrl.toast.emit("done", f"本周数据已备份：{path}")
+
+    def _open_weekly_dir(self):
+        os.makedirs(self.ctrl.store.weekly_backups_dir, exist_ok=True)
+        capture.open_path(self.ctrl.store.weekly_backups_dir)
 
     def _restore_backup(self):
         store_path = self.ctrl.store.path
@@ -871,8 +921,7 @@ class SettingsView(QWidget):
         self.ctrl.restore_data_from(path)
 
     def _open_cleanup(self):
-        dlg = CleanupDialog(self, self.ctrl)
-        dlg.exec()
+        CleanupDialog.run(self, self.ctrl)
 
     def _open_guide(self):
         from .shell import exec_dialog

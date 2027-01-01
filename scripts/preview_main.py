@@ -1,6 +1,8 @@
-"""离屏渲染主窗口五个页面到 preview/。用法：python scripts/preview_main.py"""
+"""离屏渲染主窗口四个页面到 preview/。用法：python scripts/preview_main.py"""
+import atexit
 import datetime as dt
 import os
+import shutil
 import sys
 import tempfile
 
@@ -26,10 +28,11 @@ def main():
     app = QApplication(sys.argv)
     assets.load_fonts()
     app.setStyleSheet(st.qss())
-    fd, path = tempfile.mkstemp(suffix=".json")
-    os.close(fd)
-    os.remove(path)
+    tmpdir = tempfile.mkdtemp(prefix="daigan-preview-")
+    atexit.register(shutil.rmtree, tmpdir, True)
+    path = os.path.join(tmpdir, "data.json")
     store = Store(path)
+    store.set_settings({"root_path": os.path.join(tmpdir, "shots")})
     obs = ObsClient()
     ctrl = Controller(store, obs)
     ctrl.boot()
@@ -74,7 +77,7 @@ def main():
     # "显示"但不上屏：拿到真实的 show / resize 事件（表格列宽、侧栏高度才对），屏幕上不会闪窗
     win.setAttribute(Qt.WA_DontShowOnScreen, True)
     win.show()
-    for key in ("plan", "customers", "calendar", "tasks", "settings"):
+    for key in ("plan", "tasks", "calendar", "settings"):
         win.show_page(key)
         app.processEvents()
         win.grab().save(os.path.join(OUT, f"main_{key}.png"))

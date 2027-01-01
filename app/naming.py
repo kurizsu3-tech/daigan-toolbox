@@ -17,11 +17,16 @@ def task_start(task):
     return dt.datetime.fromisoformat(task["created_at"])
 
 
+def day_folder(root, day_str):
+    """每天的根目录：<截图根目录>/<YYYY-MM-DD>。"""
+    return os.path.join(root, day_str)
+
+
 def task_folder(root, task):
     """<根目录>/<日期>/<开始HHMM>_<客户>_<游戏>-<内容>/"""
     t = task_start(task)
     name = f"{t:%H%M}_{sanitize(task['name'], 16)}_{sanitize(task['game'], 16)}-{sanitize(task['content'], 24)}"
-    return os.path.join(root, task["date"], name)
+    return os.path.join(day_folder(root, task["date"]), name)
 
 
 def shot_filename(kind, label, when=None):

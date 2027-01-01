@@ -143,7 +143,7 @@ class StepRow(QWidget):
             self.badge.setStyleSheet(f"background: {st.ACCENT_LT.name()}; color: {st.ACCENT_DK.name()}; border: 1px solid transparent; border-radius: 12px;")
         else:
             self.badge.setStyleSheet(f"background: #FFFFFF; color: {st.MUTED.name()}; border: 1px solid {st.LINE.name()}; border-radius: 12px;")
-        self.badge.setText("✓" if done else str(self.n))
+        self.badge.setText("√" if done else str(self.n))
         color = st.INK.name() if active else (st.DIM.name() if done else st.MUTED.name())
         self.label.setStyleSheet(f"color: {color}; font-weight: {'700' if active else 'normal'}; font-size: {'14px' if active else '13px'};")
         for b in self.buttons:
@@ -416,6 +416,7 @@ class TaskPage(QWidget):
         for row in self.steps:
             row.set_state(step)
         self.work.setVisible(step in (STEP_WORK, STEP_LAST))
+        self.pause_btn.setVisible(step == STEP_WORK)
         has_shots = step >= STEP_FIRST
         self.shots_label.setVisible(has_shots)
         self.shots.setVisible(has_shots)
@@ -432,7 +433,7 @@ class TaskPage(QWidget):
             STEP_LOGIN: ("已上号，下一步 →", "camera"),
             STEP_FIRST: ("首图截好了，开始代练 →", "stopwatch"),
             STEP_WORK: ("去截尾图 →", "camera_with_flash"),
-            STEP_LAST: ("完成 ✓", "check_mark_button"),
+            STEP_LAST: ("完成", "check_mark_button"),
         }.get(step)
         if primary:
             self.primary.setText(primary[0])
@@ -480,9 +481,9 @@ class TaskPage(QWidget):
             self.progress.set_value(0)
             self.progress_text.setText(f"已用 {timefmt.fmt_minutes(round(secs / 60))} · 没设预计用时（右键标题可补）")
         if step == STEP_DONE:
-            main, sub = timefmt.format_segments(task["segments"])
+            mins = timefmt.seg_seconds(task["segments"]) // 60
             n1, n2 = len(self.ctrl.shots_of(task, KIND_FIRST)), len(self.ctrl.shots_of(task, KIND_LAST))
-            self.summary_text.setText(f"完成！用时 {main}{('（' + sub + '）') if sub else ''}\n"
+            self.summary_text.setText(f"完成！用时 {timefmt.fmt_minutes(mins)}\n"
                                       f"首图 {n1} 张 · 尾图 {n2} 张 · 过程 {len(self.ctrl.shots_of(task, KIND_MID))} 张")
             self.merge_first_btn.setText(("重新合并首图" if task.get("merged_first") else "合并首图") + f"（{n1}）")
             self.merge_last_btn.setText(("重新合并尾图" if task.get("merged_last") else "合并尾图") + f"（{n2}）")
@@ -513,7 +514,7 @@ class ListPage(QWidget):
         m.setPixmap(assets.face_pixmap(assets.current_character(ctrl.settings), 72))
         self.empty_icon = m
         m.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lab = QLabel("今天还没有任务。\n在总表里加日常客户，或点下面的按钮加临时任务。")
+        lab = QLabel("今天还没有任务。\n在「任务管理 → 客户表」加客户，或点右上角「+」新增。")
         lab.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ev.addWidget(m)
@@ -521,21 +522,17 @@ class ListPage(QWidget):
         v.addWidget(self.empty)
 
         bottom = QHBoxLayout()
-        bottom.setSpacing(6)
-        self.footer = QLabel()
-        self.footer.setStyleSheet(f"color: {st.MUTED.name()}; font-size: 11px;")
-        self.add_btn = _secondary(QPushButton("临时任务"), "plus")
-        self.add_btn.clicked.connect(self.add_temp)
-        self.any_shot_btn = _secondary(QPushButton("随时截图"), "camera")
+        self.any_shot_btn = _flat(QPushButton("随时截图"), "camera")
         self.any_shot_btn.setToolTip(_hint(ctrl, "shot_any"))
         self.any_shot_btn.clicked.connect(ctrl.shot_anywhere)
-        bottom.addWidget(self.footer, 1)
+        bottom.addStretch(1)
         bottom.addWidget(self.any_shot_btn)
-        bottom.addWidget(self.add_btn)
         v.addLayout(bottom)
 
     def add_temp(self):
-        values = TempTaskDialog.create(self.overlay, self.ctrl.store.games())
+        values = TempTaskDialog.create(self.overlay, self.ctrl.store.games(),
+                                       defaults=self.ctrl.quick_defaults(),
+                                       customers=self.ctrl.data.get("customers", []))
         if values and values[0]:
             self.ctrl.add_temp(self.ctrl.today(), *values)
         elif values:
@@ -555,11 +552,6 @@ class ListPage(QWidget):
         self.list.setVisible(n > 0)
         self.empty.setVisible(n == 0)
         self.list.setFixedHeight(min(n, MAX_ROWS) * ROW_H + 2)
-        done = sum(1 for it in plan["items"] if it["status"] == "done")
-        running = sum(1 for it in plan["items"] if it["status"] == "inprogress")
-        temp = sum(1 for it in plan["items"] if it["type"] == "temp")
-        self.footer.setText(f"已完成 {done}/{n}")
-        self.footer.setToolTip(f"进行中 {running} · 临时任务 {temp}")
 
     def on_tick(self):
         self.list.tick_eta()
@@ -568,7 +560,6 @@ class ListPage(QWidget):
 class Overlay(QWidget):
     """常驻顶部的竖向悬浮面板。"""
     clickthroughChanged = Signal(bool)
-    request_main = Signal()
 
     def __init__(self, ctrl):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
@@ -666,7 +657,7 @@ class Overlay(QWidget):
         self.add_btn.setProperty("onDark", True)
         assets.set_btn_icon(self.add_btn, "plus", 16)
         self.add_btn.setFixedSize(30, 26)
-        self.add_btn.setToolTip("加一个临时代肝任务")
+        self.add_btn.setToolTip("新增任务（弹窗中可勾选快速任务）")
         self.add_btn.clicked.connect(self._add_temp)
         self.collapse_btn = QToolButton()
         self.collapse_btn.setProperty("onDark", True)
@@ -914,7 +905,7 @@ class Overlay(QWidget):
                                f"OBS {obs.state_text} · 点击开始 / 停止录制")
 
     def _collapsed_timer_clicked(self):
-        if self._click_through:
+        if self._click_through or self.ctrl.step != STEP_WORK:
             return
         self.ctrl.toggle_pause()
 
@@ -944,8 +935,13 @@ class Overlay(QWidget):
             started = bool(task.get("segments"))
             running = ctrl.is_running()
             state_txt = "计时中" if running else ("已暂停" if started else "未计时")
+            can_pause = ctrl.step == STEP_WORK
             action = "暂停" if running else "继续"
-            timer_tip = f"当前任务：{task['name']} · {task.get('content') or ''}\n点击此处{action}计时（联动录制）"
+            timer_tip = (f"当前任务：{task['name']} · {task.get('content') or ''}\n点击此处{action}计时（联动录制）"
+                         if can_pause else f"当前任务：{task['name']}\n进入「代练中」后可点击暂停或继续")
+            self.coll_timer_box.setCursor(Qt.CursorShape.PointingHandCursor if can_pause else Qt.CursorShape.ArrowCursor)
+        if not task:
+            self.coll_timer_box.setCursor(Qt.CursorShape.ArrowCursor)
         self.coll_state_label.setText(state_txt)
         self.coll_timer_box.setToolTip(timer_tip)
 

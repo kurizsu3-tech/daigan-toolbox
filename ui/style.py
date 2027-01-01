@@ -36,7 +36,7 @@ ROW_SEL = ACCENT_BG
 
 
 def font(size=None, bold=False, display=False):
-    f = assets.display_font(size or 14) if display else QFont("Microsoft YaHei UI")
+    f = QFont(assets.UI_FONT_FAMILY)
     if size:
         f.setPixelSize(size)
     f.setBold(bold)
@@ -44,8 +44,7 @@ def font(size=None, bold=False, display=False):
 
 
 def hud_font(size=12, bold=True):
-    f = QFont("Cascadia Mono")
-    f.setStyleHint(QFont.StyleHint.Monospace)
+    f = QFont(assets.UI_FONT_FAMILY)
     f.setPixelSize(size)
     f.setBold(bold)
     return f
@@ -53,7 +52,8 @@ def hud_font(size=12, bold=True):
 
 def qss():
     icons = assets.ICON_DIR.replace("\\", "/")
-    return _QSS.replace("@ICONS@", icons)
+    return (_QSS.replace("@ICONS@", icons)
+            .replace('"Microsoft YaHei UI"', f'"{assets.UI_FONT_FAMILY}"'))
 
 
 _QSS = """
