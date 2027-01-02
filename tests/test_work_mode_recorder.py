@@ -344,6 +344,8 @@ class TestControllerBuiltinRecord(unittest.TestCase):
         b = BuiltinRecorder(grabber_factory=lambda: screen, popen_factory=factory)
         ctrl = Controller(store, ObsClient(), builtin=b)
         self.addCleanup(b.shutdown)
+        msgs = []
+        b.message.connect(msgs.append)
         ctrl.save_customer({"name": "内置老板", "game": "G", "content": "C", "est_minutes": 20,
                             "schedule": new_schedule("daily"), "price": "", "contact": "",
                             "account_note": "", "note": ""})
@@ -352,19 +354,22 @@ class TestControllerBuiltinRecord(unittest.TestCase):
         ctrl.next_step()        # 上号 → 首图
         ctrl.next_step()        # 首图 → 代练中
 
-        ctrl.toggle_record()
-        self.assertTrue(wait_until(lambda: b.state == "recording"))
-        expected_dir = task["folder"]
-        self.assertTrue(task["record_path"].startswith(expected_dir))
-        self.assertEqual(task["record_path"], b.current_file)
+        with mock.patch.object(R, "find_ffmpeg", return_value="fake-ffmpeg.exe"):
+            ctrl.toggle_record()
+            self.assertTrue(wait_until(lambda: b.state == "recording"),
+                            f"内置录制未启动：state={b.state} msgs={msgs}")
+            expected_dir = task["folder"]
+            self.assertTrue(task["record_path"].startswith(expected_dir))
+            self.assertEqual(task["record_path"], b.current_file)
 
-        ctrl.toggle_pause()     # 计时暂停联动内置录制暂停
-        self.assertTrue(b.record_paused)
-        ctrl.toggle_pause()
-        self.assertFalse(b.record_paused)
+            ctrl.toggle_pause()     # 计时暂停联动内置录制暂停
+            self.assertTrue(b.record_paused)
+            ctrl.toggle_pause()
+            self.assertFalse(b.record_paused)
 
-        ctrl.finish()           # 完成自动停录并留在任务文件夹
-        self.assertTrue(wait_until(lambda: b.state == "connected" and os.path.isfile(task["record_path"] or "")))
+            ctrl.finish()           # 完成自动停录并留在任务文件夹
+            self.assertTrue(wait_until(lambda: b.state == "connected" and os.path.isfile(task["record_path"] or "")),
+                            f"内置录制未收尾：state={b.state} msgs={msgs}")
         self.assertTrue(os.path.isfile(task["record_path"]))
         self.assertTrue(task["record_path"].startswith(expected_dir))
         self.assertFalse(task.get("record_started_by_builtin"))
