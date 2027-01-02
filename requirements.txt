@@ -1,5 +1,7 @@
 PySide6==6.12.1
 websocket-client>=1.8
+# 内置录屏抓屏（纯 Python + ctypes，体积极小；打包不带内置录屏时也不会导入）
+mss>=10.2.0
 # 打包用
 pyinstaller>=6.16
 # 仅测试用（模拟 OBS 服务端）

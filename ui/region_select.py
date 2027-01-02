@@ -31,13 +31,14 @@ class RegionSelector(QWidget):
     confirmed = Signal(object)      # 全局逻辑坐标 QRect
     cancelled = Signal()
 
-    def __init__(self, image, origin, parent=None):
+    def __init__(self, image, origin, parent=None, simple=False):
         super().__init__(parent, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                          | Qt.WindowType.Tool)
         self._image = image
         self._origin = QPoint(origin)
+        self._simple = bool(simple)
         self.output_image = None
-        self.setWindowTitle("框选截图")
+        self.setWindowTitle("框选录屏区域" if self._simple else "框选截图")
         self._rect = QRect()
         self._anchor = QPoint()
         self._dragging = False
@@ -132,6 +133,11 @@ class RegionSelector(QWidget):
         self._text_input.installEventFilter(self)
 
         self._place_toolbar()
+        if self._simple:
+            self._tool_bar.hide()
+            self.hint_lab.setText("拖拽框选录制区域 · 拖动框内移动选区 · Enter/双击确认 · Esc 取消")
+            self.toolbar.adjustSize()
+            self._place_toolbar()
 
     # ---------- 工具与标注 ----------
     def _set_color(self, col):
@@ -142,7 +148,8 @@ class RegionSelector(QWidget):
             b.blockSignals(True)
             b.setChecked(key == self._tool)
             b.blockSignals(False)
-        self.hint_lab.setText(TOOL_HINTS[self._tool])
+        if not getattr(self, "_simple", False):
+            self.hint_lab.setText(TOOL_HINTS[self._tool])
         self.toolbar.adjustSize()
         self._place_toolbar()
 

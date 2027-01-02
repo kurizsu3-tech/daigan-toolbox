@@ -10,8 +10,9 @@ from datetime import date, timedelta
 import datetime as dt
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import capture, naming, scheduler as S, timefmt, win32util
-from .constants import KIND_FIRST, KIND_LAST, KIND_MID, STEP_DONE, STEP_FIRST, STEP_LAST, STEP_LOGIN, STEP_WORK
+from . import capture, naming, recorder as rec_mod, scheduler as S, timefmt, win32util
+from .constants import (KIND_FIRST, KIND_LAST, KIND_MID, STEP_DONE, STEP_FIRST, STEP_LAST, STEP_LOGIN, STEP_WORK,
+                        WORK_MODE_CAPTURE, WORK_MODE_PURE)
 from .models import new_customer, new_plan_item, new_task, now_iso, parse_price_number, uid
 from .obs import STATE_CONNECTED, STATE_RECORDING
 
@@ -26,10 +27,14 @@ class Controller(QObject):
     settingsReloaded = Signal()   # 恢复备份后：主程序需重新注册热键、重连 OBS，设置页重载
     videoSessionsFound = Signal(list)
 
-    def __init__(self, store, obs=None):
+    def __init__(self, store, obs=None, builtin=None):
         super().__init__()
         self.store = store
         self.obs = obs
+        self.builtin = builtin
+        self._builtin_bound = False
+        self._builtin_task_id = None      # 内置录屏对应的任务 id（与 OBS 的 _recording_task_id 分开，互不干扰）
+        self._rec_picker = None           # 正在进行的录屏框选层
         self.overlay = None       # 由 main 注入，截图时需要临时隐藏
         self.main_window = None   # 由 main 注入，随时截图框选时临时隐藏、截完恢复
         self._picker = None       # 正在显示的框选层，避免热键连按叠出多个
@@ -59,6 +64,29 @@ class Controller(QObject):
             obs.recordStopped.connect(self._on_record_stopped)
             obs.currentFileChanged.connect(self._on_record_file)
             obs.message.connect(lambda t: self.toast.emit("warn", t))
+        if builtin is not None:
+            self._bind_builtin(builtin)
+
+    def _bind_builtin(self, b):
+        if b is None or self._builtin_bound:
+            return
+        b.recordStopped.connect(self._on_builtin_record_stopped)
+        b.currentFileChanged.connect(self._on_builtin_record_file)
+        b.startFailed.connect(self._on_builtin_start_failed)
+        b.message.connect(lambda t: self.toast.emit("warn", t))
+        self._builtin_bound = True
+
+    def builtin_recorder(self):
+        if self.builtin is None:
+            from .recorder import BuiltinRecorder
+            self.builtin = BuiltinRecorder(self)
+        self._bind_builtin(self.builtin)
+        return self.builtin
+
+    def _rec_client(self):
+        if self.settings.get("record_backend") == "builtin":
+            return self.builtin_recorder()
+        return self.obs
 
     # ---------- 基础 ----------
     @property
@@ -294,6 +322,32 @@ class Controller(QObject):
         if not cur or not cur.get("item_id"):
             return None
         return self.store.plan_item(cur["date"], cur["item_id"])[1]
+
+    @property
+    def work_mode(self):
+        mode = self.settings.get("work_mode", WORK_MODE_CAPTURE)
+        return mode if mode in (WORK_MODE_CAPTURE, WORK_MODE_PURE) else WORK_MODE_CAPTURE
+
+    @property
+    def is_pure_mode(self):
+        return self.work_mode == WORK_MODE_PURE
+
+    def set_work_mode(self, mode):
+        if mode not in (WORK_MODE_CAPTURE, WORK_MODE_PURE) or mode == self.work_mode:
+            return
+        self.store.set_settings({"work_mode": mode})
+        if mode == WORK_MODE_PURE and self.builtin and self.builtin.state in (STATE_RECORDING, "connecting"):
+            self.builtin.stop_record()
+        cur = self.data.get("current")
+        task = self.current_task()
+        if mode == WORK_MODE_PURE and cur and task:
+            if self.step in (STEP_FIRST, STEP_LAST):
+                cur["step"] = STEP_WORK if task.get("segments") else STEP_LOGIN
+                self.store.save()
+        self.log_operation("设置", "切换代练模式", "不截图录屏模式" if mode == WORK_MODE_PURE else "截图录屏模式")
+        self.changed.emit()
+        self.taskChanged.emit()
+        self.overlay_changed.emit()
 
     @property
     def step(self):
@@ -594,7 +648,8 @@ class Controller(QObject):
                 if task["segments"] and task["segments"][-1][1] is None:
                     task["segments"][-1][1] = now_iso()
             if is_current and self.data.get("current"):
-                self.data["current"]["step"] = STEP_WORK if task and task["segments"] else STEP_FIRST
+                self.data["current"]["step"] = (STEP_WORK if task and task["segments"]
+                                                else (STEP_LOGIN if self.is_pure_mode else STEP_FIRST))
         else:
             task, _ = self._ensure_task_for_item(d.isoformat(), it)
             if task["segments"] and task["segments"][-1][1] is None:
@@ -640,8 +695,17 @@ class Controller(QObject):
         return task
 
     def next_step(self):
-        """下一步：上号 → 首图（开始自动录制）→ 代练中（开始计时）→ 尾图 → 完成。"""
+        """截图录屏：上号 → 首图（自动录制）→ 代练中 → 尾图 → 完成；
+        不截图录屏：上号 → 代练中 → 完成（步骤中不含截图与录屏）。"""
         step = self.step
+        if self.is_pure_mode:
+            if step in (STEP_LOGIN, STEP_FIRST):
+                self._set_step(STEP_WORK)
+                if not self.is_running():
+                    self._start_segment()
+            elif step in (STEP_WORK, STEP_LAST):
+                self.finish()
+            return
         if step == STEP_LOGIN:
             self._maybe_auto_record(self.current_task())
             self._set_step(STEP_FIRST)
@@ -662,6 +726,9 @@ class Controller(QObject):
         task = self.current_task()
         if not task:
             self.toast.emit("warn", "先在列表里选一个任务点开始")
+            return None
+        if self.is_pure_mode and kind in (KIND_FIRST, KIND_MID, KIND_LAST):
+            self.toast.emit("info", "当前为「不截图录屏模式」，步骤中不截图；可使用「随时截图」（默认 Alt+4）")
             return None
         if self.step in (None, STEP_LOGIN, STEP_DONE):
             self.toast.emit("warn", "请先完成「上号」，进入首图步骤后再截图")
@@ -872,16 +939,33 @@ class Controller(QObject):
         self.store.save()
         self.taskChanged.emit()
 
-    def _recording_task(self, task):
+    def _recording_task(self, task, client=None):
         """当前录制是否算这个任务的（工具开的，或在任务里手动开录的）。"""
-        return bool(self.obs and task and self._recording_task_id in (None, task["id"]))
+        client = client if client is not None else self.obs
+        return bool(client and task and self._recording_task_id in (None, task["id"]))
 
     def _pause_record_for(self, task):
+        if self.is_pure_mode:
+            return
+        if self.settings.get("record_backend") == "builtin":
+            b = self.builtin
+            if (b and self._builtin_task_id in (None, task["id"] if task else None)
+                    and b.state == STATE_RECORDING and not b.record_paused):
+                b.pause_record()
+            return
         if (self._recording_task(task) and self.obs.state == STATE_RECORDING
                 and not self.obs.record_paused):
             self.obs.pause_record()
 
     def _resume_record_for(self, task):
+        if self.is_pure_mode:
+            return
+        if self.settings.get("record_backend") == "builtin":
+            b = self.builtin
+            if (b and self._builtin_task_id in (None, task["id"] if task else None)
+                    and b.state == STATE_RECORDING and b.record_paused):
+                b.resume_record()
+            return
         if (self._recording_task(task) and self.obs.state == STATE_RECORDING
                 and self.obs.record_paused):
             self.obs.resume_record()
@@ -1460,6 +1544,12 @@ class Controller(QObject):
         return dest
 
     def toggle_record(self):
+        if self.is_pure_mode:
+            self.toast.emit("info", "「不截图录屏模式」下不启用录屏；需要截图可随时点「随时截图」")
+            return
+        if self.settings.get("record_backend") == "builtin":
+            self.toggle_builtin_record()
+            return
         if not self.obs:
             return
         if self.obs.state == STATE_RECORDING:
@@ -1480,7 +1570,162 @@ class Controller(QObject):
             self.store.save()
         self.obs.start_record()
 
+    # ---------- 内置录屏 ----------
+    def toggle_builtin_record(self):
+        if self.is_pure_mode:
+            self.toast.emit("info", "「不截图录屏模式」下不启用录屏")
+            return
+        b = self.builtin_recorder()
+        if b.state in (STATE_RECORDING, "connecting") or getattr(b, "_stopping", False):
+            b.stop_record()
+            return
+        self._start_builtin_flow(force_pick=False)
+
+    def _start_builtin_flow(self, force_pick=False):
+        s = self.settings
+        source = s.get("recorder_source", rec_mod.REC_MONITOR)
+        if source not in (rec_mod.REC_REGION, rec_mod.REC_WINDOW, rec_mod.REC_GAME, rec_mod.REC_MONITOR):
+            source = rec_mod.REC_MONITOR
+        rect = s.get("recorder_region")
+        if source == rec_mod.REC_REGION and (force_pick or not rect or s.get("recorder_region_ask")):
+            self.pick_recorder_region(lambda r: self._begin_builtin_record(source, r))
+            return True
+        return self._begin_builtin_record(source, rect)
+
+    def _begin_builtin_record(self, source, rect=None):
+        if self.is_pure_mode:
+            return False
+        b = self.builtin_recorder()
+        s = self.settings
+        task = self.current_task()
+        try:
+            folder = self._ensure_task_folder(task) if task else os.path.join(
+                s["root_path"], "录屏", dt.date.today().isoformat())
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            self.toast.emit("warn", f"录像目录创建失败：{e}")
+            return False
+        self._check_disk_space(folder)
+        name = f"录屏_{dt.datetime.now():%H-%M-%S}.mp4"
+        out_path = self._unique_path(folder, name)
+        hwnd, title, exe = 0, "", ""
+        if source == rec_mod.REC_WINDOW:
+            hwnd, title, exe = (int(s.get("recorder_target_hwnd") or 0), s.get("recorder_target_title") or "",
+                                s.get("recorder_target_exe") or "")
+            if not hwnd and not title:
+                self.toast.emit("warn", "请先在录屏设置里选择一个窗口")
+                return False
+        elif source == rec_mod.REC_GAME:
+            hwnd, title, exe = (int(s.get("recorder_game_hwnd") or 0), s.get("recorder_game_title") or "",
+                                s.get("recorder_game_exe") or "")
+            if not hwnd and not exe:
+                self.toast.emit("warn", "请先在录屏设置里选择要录制的游戏")
+                return False
+        self._builtin_task_id = task["id"] if task else None
+        if task:
+            task["record_started_by_builtin"] = True
+            task["record_path"] = out_path
+            self.store.save()
+            self.taskChanged.emit()
+        ok = b.start_record(
+            out_path, source=source, quality=s.get("recorder_quality", "1080p"),
+            encoder=s.get("recorder_encoder", "libx264"), fps=int(s.get("recorder_fps", 30) or 30),
+            rect=rect, monitor_index=int(s.get("recorder_monitor_index", 0) or 0),
+            target_hwnd=hwnd, target_title=title, target_exe=exe,
+            hide_overlay=bool(s.get("recorder_hide_overlay", False)), overlay=self.overlay)
+        if not ok:
+            self._builtin_task_id = None
+            if task and not os.path.isfile(out_path):
+                task["record_path"] = None
+                task["record_started_by_builtin"] = False
+                self.store.save()
+        return ok
+
+    def _on_builtin_start_failed(self, _msg):
+        task = self.store.task(self._builtin_task_id) if self._builtin_task_id else None
+        if task and task.get("record_path") and not os.path.isfile(task["record_path"]):
+            task["record_path"] = None
+        if task:
+            task["record_started_by_builtin"] = False
+            self.store.save()
+            self.taskChanged.emit()
+
+    def pick_recorder_region(self, on_rect):
+        """弹出纯框选层选录制区域；确认后保存到设置并回调 (x, y, w, h)。"""
+        if self._rec_picker is not None or self._picker is not None:
+            self.toast.emit("warn", "正在框选，请先确认或按 Esc 取消")
+            return False
+        ov_vis = bool(self.overlay is not None and self.overlay.isVisible())
+        if ov_vis:
+            self.overlay.hide()
+        QTimer.singleShot(150 if ov_vis else 0, lambda: self._open_rec_picker(ov_vis, on_rect))
+        return True
+
+    def _open_rec_picker(self, ov_vis, on_rect):
+        def restore():
+            if ov_vis and self.overlay is not None:
+                self.overlay.show()
+
+        try:
+            image, origin = capture.grab_desktop()
+        except Exception as e:
+            restore()
+            self.toast.emit("error", f"框选失败：{e}")
+            return
+        if image is None or image.isNull() or origin is None:
+            restore()
+            self.toast.emit("error", "框选失败：没有可用的屏幕")
+            return
+        from ui.region_select import RegionSelector
+        picker = RegionSelector(image, origin, simple=True)
+        self._rec_picker = picker
+
+        def done():
+            if self._rec_picker is picker:
+                self._rec_picker = None
+            restore()
+
+        def on_ok(global_rect):
+            done()
+            if global_rect is None:
+                return
+            try:
+                r = rec_mod.qt_logical_to_physical_rect(global_rect)
+            except Exception as e:
+                self.toast.emit("error", f"计算录制区域失败：{e}")
+                return
+            rect_list = [int(r["left"]), int(r["top"]), int(r["width"]), int(r["height"])]
+            self.store.set_settings({"recorder_region": rect_list})
+            self.overlay_changed.emit()
+            on_rect(rect_list)
+
+        def on_cancel():
+            done()
+            self.toast.emit("info", "已取消框选录屏区域")
+
+        picker.confirmed.connect(on_ok)
+        picker.cancelled.connect(on_cancel)
+        picker.show()
+        picker.raise_()
+        picker.activateWindow()
+        return True
+
+    def open_recorder_settings(self):
+        from PySide6.QtWidgets import QDialog
+        from ui.recorder_dialog import RecorderSettingsDialog
+        from ui.shell import exec_dialog
+        parent = self.main_window if (self.main_window is not None and self.main_window.isVisible()) else self.overlay
+        dlg = RecorderSettingsDialog(self, parent)
+        return exec_dialog(dlg) == QDialog.DialogCode.Accepted
+
     def _maybe_auto_record(self, task):
+        if self.is_pure_mode or not task:
+            return
+        if self.settings.get("record_backend") == "builtin":
+            if not self.settings.get("recorder_auto_record"):
+                return
+            self._start_builtin_flow(force_pick=False)
+            return
         if not (self.settings["obs_auto_record"] and self.obs and task):
             return
         if self.obs.state != STATE_CONNECTED:
@@ -1495,9 +1740,42 @@ class Controller(QObject):
         self.obs.start_record()
 
     def _maybe_stop_record(self, task):
-        if (task.get("record_started_by_tool") and self.settings["obs_auto_stop"]
-                and self.obs and self.obs.state == STATE_RECORDING):
+        if not self.settings.get("obs_auto_stop", True):
+            return
+        if (task.get("record_started_by_tool") and self.obs and self.obs.state == STATE_RECORDING):
             self.obs.stop_record()
+        if task.get("record_started_by_builtin") and self.builtin and self.builtin.state == STATE_RECORDING:
+            self.builtin.stop_record()
+
+    def _on_builtin_record_stopped(self, path):
+        rid = self._builtin_task_id
+        task = self.store.task(rid) if rid else None
+        if task is None and rid and rid in self._pending_deleted_tasks:
+            task = self._pending_deleted_tasks.pop(rid)
+        if task is None:
+            task = self.current_task()
+        self._builtin_task_id = None
+        if task and task.get("record_path") == path and os.path.isfile(path):
+            task["record_started_by_builtin"] = False
+            self.store.save()
+        if not path or not os.path.isfile(path):
+            return
+        if task:
+            self._archive_record(task, path)
+        else:
+            self._archive_unattached(path)
+
+    def _on_builtin_record_file(self, path):
+        b = self.builtin
+        if b and b.state == STATE_RECORDING and path:
+            if self._builtin_task_id is None and self.current_task():
+                self._builtin_task_id = self.current_task()["id"]
+            task = self.store.task(self._builtin_task_id) if self._builtin_task_id else self.current_task()
+            if task:
+                task["record_path"] = path
+                self.store.save()
+                if self.current_task() and self.current_task()["id"] == task["id"]:
+                    self.taskChanged.emit()
 
     def _on_record_stopped(self, path):
         rid = self._recording_task_id
@@ -1565,6 +1843,11 @@ class Controller(QObject):
                 and self._recording_task_id == task["id"]):
             task["record_path"] = self.obs.current_file
             return
+        if self.settings.get("record_backend") == "builtin":
+            b = self.builtin
+            if b and b.state == STATE_RECORDING and b.current_file and self._builtin_task_id == task["id"]:
+                task["record_path"] = b.current_file
+            return
         if task.get("record_path") or not task["segments"]:
             return
         folder = self.settings.get("obs_folder")
@@ -1584,6 +1867,8 @@ class Controller(QObject):
     # ---------- 数据重载 / 演示数据 ----------
     def reload(self):
         """从磁盘重新读数据并刷新全部界面状态（演示数据载入 / 恢复后调用）。"""
+        if self.builtin and self.builtin.state == STATE_RECORDING:
+            self.builtin.stop_record()
         self._note_dirty = False
         self._note_timer.stop()
         self.store.reload()

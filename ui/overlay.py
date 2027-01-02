@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidg
 
 from app import capture, timefmt, win32util
 from app.constants import (HOTKEY_LABELS, KIND_FIRST, KIND_LAST, KIND_MID, STEP_DONE, STEP_FIRST, STEP_LAST,
-                           STEP_LOGIN, STEP_WORK)
+                           STEP_LOGIN, STEP_WORK, WORK_MODE_CAPTURE, WORK_MODE_LABELS, WORK_MODE_PURE)
 from . import assets, style as st
 from .dialogs import ItemDialog, TempTaskDialog, ask_label, ask_minutes
 from .plan_list import ROW_H, PlanList
@@ -131,19 +131,20 @@ class StepRow(QWidget):
             h.addWidget(b)
             self.buttons.append(b)
 
-    def set_state(self, current):
-        done, active = self.n < current, self.n == current
+    def set_state(self, current, badge_text=None, force_hide_buttons=False, step_num=None):
+        n_eff = step_num if step_num is not None else self.n
+        done, active = n_eff < current, n_eff == current
         # 首图/尾图：当前步、已经过的步（可以补截）、以及代练中时可以直接截尾图；完成后全部收起
-        show_buttons = current != STEP_DONE and (
+        show_buttons = (not force_hide_buttons and current != STEP_DONE and (
             active or (self.n in (STEP_FIRST, STEP_LAST)
-                       and (done or (self.n == STEP_LAST and current == STEP_WORK))))
+                       and (done or (self.n == STEP_LAST and current == STEP_WORK)))))
         if active:
             self.badge.setStyleSheet(f"background: {st.ACCENT.name()}; color: #FFFFFF; border: 1px solid transparent; border-radius: 12px;")
         elif done:
             self.badge.setStyleSheet(f"background: {st.ACCENT_LT.name()}; color: {st.ACCENT_DK.name()}; border: 1px solid transparent; border-radius: 12px;")
         else:
             self.badge.setStyleSheet(f"background: #FFFFFF; color: {st.MUTED.name()}; border: 1px solid {st.LINE.name()}; border-radius: 12px;")
-        self.badge.setText("√" if done else str(self.n))
+        self.badge.setText("√" if done else (badge_text or str(n_eff)))
         color = st.INK.name() if active else (st.DIM.name() if done else st.MUTED.name())
         self.label.setStyleSheet(f"color: {color}; font-weight: {'700' if active else 'normal'}; font-size: {'14px' if active else '13px'};")
         for b in self.buttons:
@@ -305,7 +306,9 @@ class TaskPage(QWidget):
             b.setFixedHeight(40)
         mrow.addWidget(self.merge_first_btn, 1)
         mrow.addWidget(self.merge_last_btn, 1)
-        s.addLayout(mrow)
+        self.summary_merges = QWidget()
+        self.summary_merges.setLayout(mrow)
+        s.addWidget(self.summary_merges)
         orow = QHBoxLayout()
         orow.setSpacing(6)
         open_btn = _secondary(QPushButton("打开文件夹"), "open_file_folder")
@@ -339,6 +342,13 @@ class TaskPage(QWidget):
         menu = QMenu(self)
         menu.addAction("修改属性…", lambda: self.overlay.edit_item(item["id"], day))
         menu.addAction("改预计用时…", lambda: self.overlay._edit_est(item["id"], day))
+        menu.addSeparator()
+        cur_mode = self.ctrl.work_mode
+        for mk in (WORK_MODE_CAPTURE, WORK_MODE_PURE):
+            a = menu.addAction(WORK_MODE_LABELS[mk])
+            a.setCheckable(True)
+            a.setChecked(cur_mode == mk)
+            a.triggered.connect(lambda _=False, m=mk: self.ctrl.set_work_mode(m))
         return menu
 
     def _task_menu(self, _pos=None):
@@ -413,28 +423,49 @@ class TaskPage(QWidget):
         self.title.setText(task["name"])
         self.sub.setText(" · ".join(p for p in (task.get("game"), task.get("content"),
                                                   f"预计 {est} 分" if est else None) if p))
-        for row in self.steps:
-            row.set_state(step)
-        self.work.setVisible(step in (STEP_WORK, STEP_LAST))
-        self.pause_btn.setVisible(step == STEP_WORK)
-        has_shots = step >= STEP_FIRST
+        pure = self.ctrl.is_pure_mode
+        disp_step = STEP_WORK if (pure and step in (STEP_FIRST, STEP_LAST)) else step
+        if pure:
+            pure_cur = 1 if step == STEP_LOGIN else (2 if step in (STEP_FIRST, STEP_WORK) else step)
+            self.steps[0].set_state(pure_cur, badge_text="1", force_hide_buttons=True, step_num=1)
+            self.steps[2].set_state(pure_cur, badge_text="2", force_hide_buttons=True, step_num=2)
+        else:
+            self.steps[0].set_state(step)
+            self.steps[2].set_state(step)
+        self.steps[1].setVisible(not pure)
+        self.steps[2].setVisible(True)
+        self.steps[3].setVisible(not pure)
+        self.work.setVisible(disp_step in (STEP_WORK, STEP_LAST))
+        self.pause_btn.setVisible(disp_step == STEP_WORK)
+        self.mid_btn.setVisible(not pure)
+        self.mid_tag.setVisible(not pure)
+        has_shots = bool(task.get("shots")) if pure else step >= STEP_FIRST
         self.shots_label.setVisible(has_shots)
         self.shots.setVisible(has_shots)
         self.summary.setVisible(step == STEP_DONE)
+        self.summary_merges.setVisible(not pure)
         self.links.setVisible(step != STEP_DONE)
         self.primary.setVisible(step != STEP_DONE)
-        self.to_work_link.setVisible(step == STEP_LAST)
+        self.to_work_link.setVisible(step == STEP_LAST and not pure)
         self.reload_shots(task)
         if self.note.text() != (task.get("note") or ""):
             self.note.blockSignals(True)
             self.note.setText(task.get("note") or "")
             self.note.blockSignals(False)
-        primary = {
-            STEP_LOGIN: ("已上号，下一步 →", "camera"),
-            STEP_FIRST: ("首图截好了，开始代练 →", "stopwatch"),
-            STEP_WORK: ("去截尾图 →", "camera_with_flash"),
-            STEP_LAST: ("完成", "check_mark_button"),
-        }.get(step)
+        if pure:
+            primary = {
+                STEP_LOGIN: ("已上号，开始代练 →", "play_button"),
+                STEP_FIRST: ("已上号，开始代练 →", "play_button"),
+                STEP_WORK: ("完成代练 →", "check_mark_button"),
+                STEP_LAST: ("完成代练 →", "check_mark_button"),
+            }.get(step)
+        else:
+            primary = {
+                STEP_LOGIN: ("已上号，下一步 →", "camera"),
+                STEP_FIRST: ("首图截好了，开始代练 →", "stopwatch"),
+                STEP_WORK: ("去截尾图 →", "camera_with_flash"),
+                STEP_LAST: ("完成", "check_mark_button"),
+            }.get(step)
         if primary:
             self.primary.setText(primary[0])
             assets.set_btn_icon(self.primary, primary[1], 20)
@@ -483,8 +514,13 @@ class TaskPage(QWidget):
         if step == STEP_DONE:
             mins = timefmt.seg_seconds(task["segments"]) // 60
             n1, n2 = len(self.ctrl.shots_of(task, KIND_FIRST)), len(self.ctrl.shots_of(task, KIND_LAST))
-            self.summary_text.setText(f"完成！用时 {timefmt.fmt_minutes(mins)}\n"
-                                      f"首图 {n1} 张 · 尾图 {n2} 张 · 过程 {len(self.ctrl.shots_of(task, KIND_MID))} 张")
+            if self.ctrl.is_pure_mode:
+                n_any = len(task.get("shots") or [])
+                extra = f"\n随时截图 {n_any} 张" if n_any else ""
+                self.summary_text.setText(f"完成！用时 {timefmt.fmt_minutes(mins)}{extra}")
+            else:
+                self.summary_text.setText(f"完成！用时 {timefmt.fmt_minutes(mins)}\n"
+                                          f"首图 {n1} 张 · 尾图 {n2} 张 · 过程 {len(self.ctrl.shots_of(task, KIND_MID))} 张")
             self.merge_first_btn.setText(("重新合并首图" if task.get("merged_first") else "合并首图") + f"（{n1}）")
             self.merge_last_btn.setText(("重新合并尾图" if task.get("merged_last") else "合并尾图") + f"（{n2}）")
             self.merge_first_btn.setEnabled(n1 > 0)
@@ -522,9 +558,12 @@ class ListPage(QWidget):
         v.addWidget(self.empty)
 
         bottom = QHBoxLayout()
+        self.mode_btn = _flat(QPushButton())
+        self.mode_btn.clicked.connect(lambda: self.overlay._show_mode_menu(self.mode_btn))
         self.any_shot_btn = _flat(QPushButton("随时截图"), "camera")
         self.any_shot_btn.setToolTip(_hint(ctrl, "shot_any"))
         self.any_shot_btn.clicked.connect(ctrl.shot_anywhere)
+        bottom.addWidget(self.mode_btn)
         bottom.addStretch(1)
         bottom.addWidget(self.any_shot_btn)
         v.addLayout(bottom)
@@ -548,6 +587,9 @@ class ListPage(QWidget):
     def refresh(self):
         plan = self.ctrl.plan()
         n = len(plan["items"])
+        pure = self.ctrl.is_pure_mode
+        self.mode_btn.setText(f"模式：{'不截图录屏' if pure else '截图录屏'}")
+        self.mode_btn.setToolTip("点击切换「截图录屏模式 / 不截图录屏模式」")
         self.list.reload(plan)
         self.list.setVisible(n > 0)
         self.empty.setVisible(n == 0)
@@ -632,10 +674,11 @@ class Overlay(QWidget):
         cl.setContentsMargins(12, 10, 12, 12)
         cl.setSpacing(6)
         h = self.header.layout()
+        h.setSpacing(4)
         self.mascot = QLabel()
         self.mascot.setPixmap(assets.avatar(assets.current_character(ctrl.settings), 28))
         self.date_label = QLabel()
-        self.date_label.setFont(st.font(14, True))
+        self.date_label.setFont(st.font(12, False))
         self.date_label.setStyleSheet(f"color: {st.INK.name()}; background: transparent;")
         self.count_label = QLabel("0/0")
         self.count_label.setFont(st.font(11, True))
@@ -646,11 +689,17 @@ class Overlay(QWidget):
         h.addWidget(self.date_label)
         h.addWidget(self.count_label)
         h.addStretch(1)
+        self.mode_btn = QToolButton()
+        self.mode_btn.setProperty("onDark", True)
+        self.mode_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.mode_btn.setFixedSize(30, 26)
+        self.mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mode_btn.clicked.connect(lambda: self._show_mode_menu(self.mode_btn))
         self.through_btn = QToolButton()
         self.through_btn.setProperty("onDark", True)
         self.through_btn.setText("穿透")
         self.through_btn.setCheckable(True)
-        self.through_btn.setFixedWidth(46)
+        self.through_btn.setFixedWidth(42)
         self.through_btn.setToolTip("鼠标穿透：打开后鼠标直接点到游戏，但「穿透」按钮本身仍可点击，点它直接关回来")
         self.through_btn.toggled.connect(lambda on: self.set_click_through(on))
         self.add_btn = QToolButton()
@@ -665,7 +714,7 @@ class Overlay(QWidget):
         self.collapse_btn.setFixedHeight(26)
         self._style_collapse_btn()
         self.collapse_btn.clicked.connect(self.toggle_collapse)
-        for b in (self.through_btn, self.add_btn, self.collapse_btn):
+        for b in (self.mode_btn, self.through_btn, self.add_btn, self.collapse_btn):
             h.addWidget(b)
 
         self.pages = QStackedWidget()
@@ -678,13 +727,16 @@ class Overlay(QWidget):
         # 录制控制条内嵌在悬浮窗卡片底部（列表 / 单任务模式都在），不再挂在窗户外侧
         self.rec_bar = RecordBar(self.content)
         self.rec_bar.clicked.connect(ctrl.toggle_record)
+        self.rec_bar.configureRequested.connect(ctrl.open_recorder_settings)
         cl.addWidget(self.rec_bar)
+        self._bound_builtin = None
 
         set_overlay(self)
         ctrl.changed.connect(self.refresh)
         ctrl.taskChanged.connect(self.refresh)
         ctrl.tick.connect(self._on_tick)
         ctrl.overlay_changed.connect(self.refresh_character)
+        ctrl.overlay_changed.connect(self.refresh)
         self._ticks = 0
         if ctrl.obs:
             ctrl.obs.stateChanged.connect(lambda _s: self.update_record())
@@ -870,6 +922,9 @@ class Overlay(QWidget):
         plan = self.ctrl.plan()
         today = dt.date.today()
         self.date_label.setText(f"{today:%m-%d} 周{WEEKDAYS[today.weekday()]}")
+        assets.set_btn_icon(self.mode_btn, "stopwatch" if self.ctrl.is_pure_mode else "camera", 15)
+        self.mode_btn.setToolTip(
+            f"当前为「{WORK_MODE_LABELS[self.ctrl.work_mode]}」，点击切换截图录屏 / 不截图录屏模式或设置录屏参数")
         done = sum(1 for it in plan["items"] if it["status"] == "done")
         self.count_label.setText(f"{done}/{len(plan['items'])}")
         self.add_btn.setVisible(not task and not self._collapsed)
@@ -894,15 +949,47 @@ class Overlay(QWidget):
         self.setFixedHeight(h)
 
     def update_record(self):
-        """内嵌录制条：就绪 = 浅绿白底；没连上 = 浅灰绿；录制中 = 红色计时；暂停 = 深灰。"""
-        obs = self.ctrl.obs
+        """内嵌录制条：支持 OBS 和内置录屏两种引擎；不截图录屏模式下隐藏录屏控件。"""
+        pure = self.ctrl.is_pure_mode
         self._update_collapsed_bar()
+        if hasattr(self, "coll_rec_box"):
+            self.coll_rec_box.setVisible(not pure)
+        if pure:
+            self.rec_bar.hide()
+            return
+        if self.ctrl.settings.get("record_backend") == "builtin":
+            b = self.ctrl.builtin_recorder()
+            if self._bound_builtin is not b:
+                self._bound_builtin = b
+                b.stateChanged.connect(lambda _s: self.update_record())
+                b.tick.connect(lambda _n: self.update_record())
+                b.pausedChanged.connect(lambda _p: self.update_record())
+            self.rec_bar.show()
+            self.rec_bar.set_state(b.state, b.record_seconds, b.record_paused,
+                                   f"内置录屏（{b.state_text}）· 左键开始/停止 · 右键录屏设置",
+                                   standalone=True, engine_name="内置")
+            return
+        obs = self.ctrl.obs
         if not obs:
             self.rec_bar.hide()
             return
         self.rec_bar.show()
         self.rec_bar.set_state(obs.state, obs.record_seconds, obs.record_paused,
-                               f"OBS {obs.state_text} · 点击开始 / 停止录制")
+                               f"OBS {obs.state_text} · 左键开始/停止 · 右键录屏设置")
+
+    def _show_mode_menu(self, anchor=None):
+        menu = QMenu(self)
+        cur_mode = self.ctrl.work_mode
+        for mode_key in (WORK_MODE_CAPTURE, WORK_MODE_PURE):
+            a = menu.addAction(WORK_MODE_LABELS[mode_key])
+            a.setCheckable(True)
+            a.setChecked(cur_mode == mode_key)
+            a.triggered.connect(lambda _=False, m=mode_key: self.ctrl.set_work_mode(m))
+        menu.addSeparator()
+        menu.addAction("录屏参数设置…", self.ctrl.open_recorder_settings)
+        if not isinstance(anchor, QWidget):
+            anchor = self.mode_btn
+        exec_menu(menu, anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
     def _collapsed_timer_clicked(self):
         if self._click_through or self.ctrl.step != STEP_WORK:
@@ -910,7 +997,17 @@ class Overlay(QWidget):
         self.ctrl.toggle_pause()
 
     def _collapsed_rec_clicked(self):
-        if self._click_through:
+        if self._click_through or self.ctrl.is_pure_mode:
+            return
+        if self.ctrl.settings.get("record_backend") == "builtin":
+            b = self.ctrl.builtin
+            if b and b.state == "recording":
+                if b.record_paused:
+                    b.resume_record()
+                else:
+                    b.pause_record()
+            else:
+                self.ctrl.toggle_record()
             return
         obs = self.ctrl.obs
         if obs and obs.state == "recording":
@@ -925,6 +1022,7 @@ class Overlay(QWidget):
         if not hasattr(self, "collapsed_bar"):
             return
         ctrl = self.ctrl
+        pure = ctrl.is_pure_mode
         task = ctrl.current_task()
         secs = ctrl.elapsed_seconds() if task else 0
         self.coll_time_label.setText(timefmt.fmt_clock(secs))
@@ -945,6 +1043,26 @@ class Overlay(QWidget):
         self.coll_state_label.setText(state_txt)
         self.coll_timer_box.setToolTip(timer_tip)
 
+        self.coll_rec_box.setVisible(not pure)
+        if pure:
+            return
+        if ctrl.settings.get("record_backend") == "builtin":
+            b = ctrl.builtin
+            is_rec = bool(b and b.state == "recording")
+            if is_rec and b.record_paused:
+                rec_txt, color = f"● 录制暂停 {timefmt.fmt_clock(b.record_seconds)}", "#D97706"
+                rec_tip = "点击继续录制"
+            elif is_rec:
+                rec_txt, color = f"● 录制中 {timefmt.fmt_clock(b.record_seconds)}", "#DC4C4C"
+                rec_tip = "点击暂停录制"
+            else:
+                rec_txt, color = "未录制", st.DIM.name()
+                rec_tip = "点击开始内置录屏"
+            self.coll_rec_label.setText(rec_txt)
+            self.coll_rec_box.setToolTip(rec_tip)
+            self.coll_rec_label.setStyleSheet(
+                f"color: {color}; font-size: 11px; font-weight: {'700' if is_rec else '400'}; background: transparent;")
+            return
         obs = ctrl.obs
         is_rec = bool(obs and obs.state == "recording")
         if not obs:

@@ -10,9 +10,11 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QFileDial
 
 from app import capture, demo
 from app.autostart import is_autostart, set_autostart
-from app.constants import APP_NAME, DEFAULT_HOTKEYS, DATA_DIR, DATA_FILE, HOTKEY_LABELS, default_settings
+from app.constants import (APP_NAME, DEFAULT_HOTKEYS, DATA_DIR, DATA_FILE, HOTKEY_LABELS, WORK_MODE_CAPTURE,
+                           WORK_MODE_LABELS, WORK_MODE_PURE, default_settings)
 from . import assets
 from .dialogs import CleanupDialog
+from .recorder_dialog import RecorderOptionsWidget
 from .shell import ask_yes, pick_dir, pick_open_file, pick_save_path
 
 try:
@@ -206,6 +208,18 @@ class SettingsView(QWidget):
 
         # 截图与录屏
         page, v = _scroll_page()
+        mode_g, modev = _group("代练模式")
+        self.work_mode = QComboBox()
+        for mk in (WORK_MODE_CAPTURE, WORK_MODE_PURE):
+            self.work_mode.addItem(WORK_MODE_LABELS[mk], mk)
+        self.work_mode.currentIndexChanged.connect(self._update_work_mode_tip)
+        modev.addWidget(self.work_mode)
+        self.work_mode_tip = QLabel()
+        self.work_mode_tip.setObjectName("muted")
+        self.work_mode_tip.setWordWrap(True)
+        modev.addWidget(self.work_mode_tip)
+        v.addWidget(mode_g)
+
         g, gv = _group("截图与文件")
         form = QFormLayout()
         self.root_path = QLineEdit()
@@ -288,6 +302,11 @@ class SettingsView(QWidget):
         help_lab.setToolTip("密码留空表示 OBS 未设置密码；开启 OBS 控制后本工具可自动开始和停止录制。")
         gv.addWidget(help_lab)
         v.addWidget(g)
+
+        rg, rgv = _group("内置录屏（免 OBS）")
+        self.recorder_opts = RecorderOptionsWidget(self.ctrl)
+        rgv.addWidget(self.recorder_opts)
+        v.addWidget(rg)
 
         vg, vgv = _group("网页视频全局控制（浏览器内播放的视频）")
         vform = QFormLayout()
@@ -473,6 +492,16 @@ class SettingsView(QWidget):
         if key in TAB_KEYS:
             self.settings_tabs.setCurrentIndex(TAB_KEYS[key])
 
+    def _update_work_mode_tip(self, *_args):
+        if self.work_mode.currentData() == WORK_MODE_PURE:
+            self.work_mode_tip.setText(
+                "不截图录屏模式：悬浮窗步骤简化为「上号 → 代练中 → 完成」，代练状态下不含首图/尾图/过程截图步骤、"
+                "截图列表与录屏控制条，也不自动录像；「随时截图」（默认 Alt+4）随时可用，适合只记时长的订单。")
+        else:
+            self.work_mode_tip.setText(
+                "截图录屏模式：完整流程「上号 → 截图首图 → 代练中（过程截图/录屏）→ 截图尾图 → 完成」，"
+                "录屏可选 OBS 或下方内置录屏引擎。")
+
     # ---------- 读写 ----------
     def refresh(self):
         self.obs_status.setText(self.obs.state_text if self.obs else "OBS 控制不可用")
@@ -498,6 +527,10 @@ class SettingsView(QWidget):
             self.merge_auto_split.setChecked(bool(s.get("merge_auto_split", True)))
             self.merge_max_height.setValue(int(s.get("merge_max_height", 8000) or 8000))
             self.min_free_disk_gb.setValue(int(s.get("min_free_disk_gb", 5) or 0))
+            wm_idx = self.work_mode.findData(s.get("work_mode", WORK_MODE_CAPTURE))
+            self.work_mode.setCurrentIndex(max(0, wm_idx))
+            self._update_work_mode_tip()
+            self.recorder_opts.load(s)
             self.overtime_remind.setChecked(bool(s.get("overtime_remind", True)))
             self.video_seek_seconds.setValue(int(s.get("video_seek_seconds", 10) or 10))
             va = s.get("video_target_app", "") or ""
@@ -597,7 +630,12 @@ class SettingsView(QWidget):
             "bg_blur": self.bg_blur.value(),
             "motion_enabled": self.motion_enabled.isChecked(),
         }
+        values.update(self.recorder_opts.values())
+        wm = self.work_mode.currentData() or WORK_MODE_CAPTURE
+        values["work_mode"] = wm
+        self.ctrl.set_work_mode(wm)
         self.ctrl.store.set_settings(values)
+        self.ctrl.taskChanged.emit()
         self.ctrl.log_operation("设置", "保存设置", "更新配置项：" + "、".join(sorted(values.keys())))
         try:
             set_autostart(self.autostart.isChecked())

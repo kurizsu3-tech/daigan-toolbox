@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      with_recorder:
+        description: 额外构建一份带内置录屏组件的包
+        type: boolean
+        default: false
 
 jobs:
   test-and-build:
@@ -24,15 +30,9 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests
 
-      - name: Build with PyInstaller spec
-        run: python -m PyInstaller --noconfirm --clean DaiganToolbox.spec
+      - name: Build lite package (no built-in ffmpeg)
+        run: python scripts/release.py --skip-tests --no-zip
 
-      - name: Verify packaged modules
-        shell: bash
-        run: |
-          python - <<'PY'
-          toc = open("build/DaiganToolbox/PYZ-00.toc", encoding="utf-8", errors="replace").read()
-          for mod in ("ui.region_select", "app.media_control", "ui.welcome"):
-              assert mod in toc, f"missing in PYZ: {mod}"
-          print("packaged modules OK")
-          PY
+      - name: Build optional built-in recorder package
+        if: github.event_name == 'workflow_dispatch' && inputs.with_recorder
+        run: python scripts/release.py --skip-tests --with-recorder --no-zip --distpath dist-recorder

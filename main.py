@@ -87,6 +87,7 @@ def create_app(argv=None, instance_name=SINGLE_INSTANCE, store=None):
             log.log_error(f"热键注册失败：{errs}")
     ctrl.settingsReloaded.connect(apply_runtime_settings)
     app.aboutToQuit.connect(lambda: ctrl._media is not None and ctrl._media.shutdown())
+    app.aboutToQuit.connect(lambda: ctrl.builtin is not None and ctrl.builtin.shutdown())
 
     overlay.show()
     win.show()
@@ -121,6 +122,8 @@ def dispatch(ctrl, overlay, action):
         ctrl.take_shot(KIND_LAST)
     elif action == "shot_any":
         ctrl.shot_anywhere()
+    elif action == "toggle_record":
+        ctrl.toggle_record()
     elif action == "video_toggle":
         ctrl.control_video("toggle")
     elif action == "video_back":

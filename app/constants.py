@@ -3,7 +3,7 @@ import os
 
 APP_NAME = "代肝工具箱"
 APP_SLUG = "daigan-toolbox"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.3.0"
 DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
 
@@ -13,10 +13,18 @@ KIND_FIRST, KIND_MID, KIND_LAST = "首图", "过程", "尾图"
 
 STEP_LOGIN, STEP_FIRST, STEP_WORK, STEP_LAST, STEP_DONE = 1, 2, 3, 4, 5
 
+WORK_MODE_CAPTURE = "capture"       # 截图录屏模式：上号 → 截图首图 → 代练中（截图/录屏）→ 截图尾图 → 完成
+WORK_MODE_PURE = "pure"             # 不截图录屏模式：上号 → 代练中（无截图/录屏步骤，保留随时截图）→ 完成
+WORK_MODE_LABELS = {
+    WORK_MODE_CAPTURE: "截图录屏模式",
+    WORK_MODE_PURE: "不截图录屏模式",
+}
+
 HOTKEY_LABELS = {
     "toggle_overlay": "显示/隐藏悬浮窗",
     "toggle_clickthrough": "悬浮窗鼠标穿透 开/关",
-    "next_step": "下一步（上号 → 首图 → 代练中 → 尾图 → 完成）",
+    "next_step": "下一步（截图录屏：上号→首图→代练→尾图；不截图录屏：上号→代练→完成）",
+    "toggle_record": "开始 / 停止录屏（按当前录屏引擎）",
     "shot_first": "截首图",
     "toggle_pause": "暂停/继续计时",
     "shot_mid": "过程截图",
@@ -37,6 +45,7 @@ DEFAULT_HOTKEYS = {
     "shot_any": "Alt+4",              # 随时截图
     "toggle_clickthrough": "Alt+M",   # M = Mouse，穿透开 / 关必须随时能按回
     "toggle_overlay": "Alt+H",          # H = Hide，老板键式快速显隐（可逆操作一律两键）
+    "toggle_record": "Alt+R",           # R = Record，录屏开 / 关（不截图录屏模式下不生效）
     # 唯一不可轻易撤销的操作保留三键，防误触直接结算
     "finish": "Ctrl+Alt+Enter",
     # 后台视频：J / K / L 相邻一排，倒退 / 暂停 / 快进右手位置固定
@@ -47,6 +56,7 @@ DEFAULT_HOTKEYS = {
 # 历史版本默认热键：存储值仍等于旧默认时自动升级；用户自己改过的组合不在列表里，保持不变。
 LEGACY_HOTKEYS = {
     "toggle_overlay": ("Ctrl+Alt+Shift+D", "Ctrl+Alt+D"),
+    "toggle_record": (),
     "toggle_clickthrough": ("Ctrl+Alt+Shift+M", "Ctrl+Alt+P", "Ctrl+Alt+Shift+P"),
     "next_step": ("Ctrl+Alt+Enter",),
     "shot_first": ("Ctrl+Alt+2",),
@@ -85,6 +95,24 @@ def default_settings():
         "bg_dim": 30,                    # 背景浅色遮罩百分比（0~60）
         "bg_blur": 8,                    # 背景模糊半径（0~20）
         "motion_enabled": True,          # 界面与立绘动效总开关
+        "work_mode": WORK_MODE_CAPTURE,     # capture=截图录屏模式；pure=不截图录屏模式
+        "record_backend": "obs",            # obs / builtin（内置录屏）
+        "recorder_source": "monitor",       # region / window / game / monitor
+        "recorder_quality": "1080p",        # original / 2k / 1080p / 720p / 540p
+        "recorder_encoder": "libx264",      # libx264 / h264_mf / h264_nvenc / mpeg4
+        "recorder_fps": 30,
+        "recorder_monitor_index": 0,        # 0 = 鼠标所在显示器，1..N = 第 N 台
+        "recorder_region": None,            # [x, y, w, h] 物理像素，框选后保存
+        "recorder_region_ask": False,       # 每次开录都重新框选区域
+        "recorder_target_hwnd": 0,          # 选择窗口：句柄 + 标题（句柄失效时按标题/进程找回）
+        "recorder_target_title": "",
+        "recorder_target_exe": "",
+        "recorder_game_hwnd": 0,            # 选择游戏：记住进程名，游戏重启后也能自动匹配
+        "recorder_game_title": "",
+        "recorder_game_exe": "",
+        "recorder_hide_overlay": False,     # 内置录制时把悬浮窗设为透明（不摄入画面）
+        "recorder_auto_record": False,      # 内置录屏：进入代练中时自动开录
+        "recorder_ffmpeg_path": "",         # 可选：自定义 ffmpeg.exe 路径
         "obs_enabled": True,
         "obs_host": "127.0.0.1",
         "obs_port": 4455,

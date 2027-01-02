@@ -108,6 +108,7 @@ def new_task(date_str, item):
         "shots": [],                  # [{"kind","label","time","path"}]
         "record_path": None,
         "record_started_by_tool": False,
+        "record_started_by_builtin": False,
         "note": "",
         "merged_first": None,
         "merged_last": None,

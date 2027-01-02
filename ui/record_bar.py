@@ -9,9 +9,10 @@ from . import assets, style as st
 
 
 class RecordBar(QWidget):
-    """浅绿白底（就绪）/ 浅灰绿（未连接）/ 红色计时（录制中）/ 柔和深灰（已暂停），点一下开始或停止。"""
+    """浅绿白底（就绪）/ 浅灰绿（未连接）/ 红色计时（录制中）/ 柔和深灰（已暂停）。左键开始/停止，右键设置。"""
 
     clicked = Signal()
+    configureRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -21,12 +22,16 @@ class RecordBar(QWidget):
         self._paused = False
         self._seconds = 0
         self._hover = False
-        self.setToolTip("开始 / 停止 OBS 录制")
+        self._standalone = False
+        self._engine_name = "OBS"
+        self.setToolTip("开始 / 停止 OBS 录制（右键设置）")
 
-    def set_state(self, state, seconds=0, paused=False, tooltip=None):
+    def set_state(self, state, seconds=0, paused=False, tooltip=None, standalone=False, engine_name="OBS"):
         self._state = state
         self._paused = bool(paused)
         self._seconds = int(seconds or 0)
+        self._standalone = bool(standalone)
+        self._engine_name = engine_name or "OBS"
         if tooltip is not None:
             self.setToolTip(tooltip)
         self.update()
@@ -44,6 +49,8 @@ class RecordBar(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
             self.clicked.emit()
+        elif e.button() == Qt.MouseButton.RightButton and self.rect().contains(e.position().toPoint()):
+            self.configureRequested.emit()
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -52,7 +59,7 @@ class RecordBar(QWidget):
         path = QPainterPath()
         path.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10, 10)
         rec = self._state == STATE_RECORDING
-        connected = self._state == STATE_CONNECTED
+        connected = self._state == STATE_CONNECTED or (self._standalone and self._state not in (STATE_RECORDING, STATE_CONNECTING))
         if rec and self._paused:
             bg = QColor("#46534C") if self._hover else QColor("#55645C")
             fg, border, dot, hint_color = QColor("#FFFFFF"), st.RED, QColor("#FF8F93"), QColor(255, 255, 255, 210)
@@ -85,11 +92,12 @@ class RecordBar(QWidget):
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, timefmt.fmt_clock(self._seconds))
             hint = "点击停止"
         elif connected:
-            title, hint = "录制", "OBS 就绪"
+            title = "录制"
+            hint = f"{self._engine_name} 就绪" if self._engine_name else "就绪"
         elif self._state == STATE_CONNECTING:
-            title, hint = "OBS 连接中…", ""
+            title, hint = (f"{self._engine_name} 启动中…", "") if self._standalone else ("OBS 连接中…", "")
         else:
-            title, hint = "OBS 未连接", ""
+            title, hint = f"{self._engine_name} 未连接", "" if not self._standalone else "点击重试"
         if not rec:
             p.setFont(st.font(13, True))
             p.setPen(fg)

@@ -3,6 +3,7 @@ __pycache__/
 preview/
 build/
 dist/
+vendor/ffmpeg/
 demo/
 release/
 *.spec.bak
